@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -141,7 +142,71 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-team", type=int, default=4, help="Maximum players per team (default: 4)")
     parser.add_argument("--gpp-strength", type=float, default=0.3,
                         help="Ownership leverage strength 0.0-1.0 (0=off, 0.3=default, 1.0=max)")
+    parser.add_argument("--mode", type=str, default="gpp",
+                        choices=["gpp", "cash"],
+                        help="Build mode: gpp (multi-archetype GPP) or cash (floor-first)")
+    parser.add_argument("--strategy", type=str, default="multi",
+                        choices=["single", "multi"],
+                        help="single = v1-style (best N from one pool), multi = archetype diversity")
     return parser.parse_args()
+
+
+# ============================================================
+# LINEUP ARCHETYPES
+# Each archetype modifies how candidates are scored/filtered.
+# GPP mode builds one lineup per archetype for differentiation.
+# Cash mode builds all lineups with cash archetype.
+# ============================================================
+
+@dataclass
+class LineupArchetype:
+    """Configuration for a single lineup construction philosophy."""
+    name: str
+    label: str
+
+    leverage_weight: float = 1.0
+    correlation_weight: float = 1.0
+    floor_weight: float = 1.0
+    ceiling_weight: float = 1.0
+
+    max_punts: int = 8
+    min_mid_salary: int = 0
+    min_stack_depth: int = 1
+    min_studs: int = 0
+    min_hi_mid: int = 0
+    max_ownership_avg: float = 100.0
+    max_overlap: int = 5
+
+
+GPP_ARCHETYPES = [
+    LineupArchetype(
+        # THICK_MIDDLE: forces hi-mid salary players ($6.5-9K), max 1 punt.
+        # Data: optimal lineups avg 3.4 studs + 3.6 hi-mids + 0.9 mids + 0.1 punts.
+        name="thick_middle", label="\U0001f3cb THICK_MIDDLE",
+        leverage_weight=0.8, correlation_weight=1.0,
+        floor_weight=0.9, ceiling_weight=1.1,
+        max_punts=1, min_mid_salary=4, min_stack_depth=2, min_studs=2, min_hi_mid=3, max_overlap=4,
+    ),
+    LineupArchetype(
+        name="balanced", label="\U0001f4ca BALANCED",
+        leverage_weight=0.7, correlation_weight=1.0,
+        floor_weight=1.2, ceiling_weight=0.9,
+        max_punts=2, min_mid_salary=2, min_stack_depth=2, max_overlap=4,
+    ),
+    LineupArchetype(
+        name="stacker", label="\U0001f517 STACKER",
+        leverage_weight=0.9, correlation_weight=1.5,
+        floor_weight=0.7, ceiling_weight=1.1,
+        max_punts=3, min_mid_salary=0, min_stack_depth=3, max_overlap=4,
+    ),
+]
+
+CASH_ARCHETYPE = LineupArchetype(
+    name="cash", label="\U0001f4b5 CASH",
+    leverage_weight=0.0, correlation_weight=0.5,
+    floor_weight=2.0, ceiling_weight=0.3,
+    max_punts=1, min_mid_salary=3, min_stack_depth=0, max_overlap=5,
+)
 
 
 def parse_base_positions(raw_position: str) -> List[str]:
@@ -311,6 +376,151 @@ def compute_ownership_leverage(salaries: np.ndarray, ownership: np.ndarray,
 
     return bonus
 
+
+
+def _salary_bucket(salary: float) -> str:
+    if salary < 4000:
+        return "s0"
+    if salary < 5000:
+        return "s1"
+    if salary < 6500:
+        return "s2"
+    if salary < 9000:
+        return "s3"
+    return "s4"
+
+
+def _own_bucket(own: float) -> str:
+    if own < 5:
+        return "o0"
+    if own < 10:
+        return "o1"
+    if own < 20:
+        return "o2"
+    if own < 30:
+        return "o3"
+    return "o4"
+
+
+def _ratio_bucket(ratio: float) -> str:
+    if ratio < 1.3:
+        return "r0"
+    if ratio < 1.6:
+        return "r1"
+    if ratio < 2.0:
+        return "r2"
+    if ratio < 2.5:
+        return "r3"
+    return "r4"
+
+
+def compute_surprise_edge(df: pd.DataFrame, gpp_strength: float = 0.3) -> Tuple[np.ndarray, np.ndarray, Dict[str, Dict[str, float]]]:
+    """Estimate surprise edge from historical backtest outcomes.
+
+    Surprise = actual_fp >= projected * 1.20
+    Bonus ~ P(surprise) * magnitude * uniqueness
+    """
+    import sqlite3
+
+    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    n = len(df)
+    if not db_path.exists() or n == 0:
+        return np.zeros(n, dtype=float), df["Ceiling"].to_numpy(dtype=float), {}
+
+    by_bin: Dict[Tuple[str, str, str], Dict[str, float]] = {}
+    by_bin_fallback: Dict[Tuple[str, str], Dict[str, float]] = {}
+    per_player_actuals: Dict[str, List[float]] = {}
+
+    try:
+        con = sqlite3.connect(str(db_path))
+        rows = con.execute(
+            """
+            SELECT name, salary, projected, actual_fp, proj_ownership, ceiling
+            FROM backtest
+            WHERE projected > 0 AND actual_fp IS NOT NULL
+            """
+        ).fetchall()
+        con.close()
+
+        for name, salary, proj, actual, own, ceil in rows:
+            name_n = normalize_name(str(name)).strip().lower()
+            salary = float(salary or 0)
+            proj = float(proj or 0)
+            actual = float(actual or 0)
+            own = float(own or 0)
+            ceil = float(ceil or 0)
+            if proj <= 0:
+                continue
+
+            sb = _salary_bucket(salary)
+            ob = _own_bucket(own)
+            rb = _ratio_bucket(ceil / max(proj, 1e-6))
+            key = (sb, ob, rb)
+            fb = (sb, ob)
+
+            is_surprise = actual >= (proj * 1.20)
+            mag = max(actual - proj, 0.0) if is_surprise else 0.0
+
+            d = by_bin.setdefault(key, {"n": 0.0, "surprise": 0.0, "mag_sum": 0.0})
+            d["n"] += 1.0
+            d["surprise"] += 1.0 if is_surprise else 0.0
+            d["mag_sum"] += mag
+
+            d2 = by_bin_fallback.setdefault(fb, {"n": 0.0, "surprise": 0.0, "mag_sum": 0.0})
+            d2["n"] += 1.0
+            d2["surprise"] += 1.0 if is_surprise else 0.0
+            d2["mag_sum"] += mag
+
+            per_player_actuals.setdefault(name_n, []).append(actual)
+
+    except Exception as e:
+        print(f"  Surprise edge error: {e}")
+        return np.zeros(n, dtype=float), df["Ceiling"].to_numpy(dtype=float), {}
+
+    names = df["Name"].to_numpy(dtype=str)
+    salaries = df["Salary"].to_numpy(dtype=float)
+    projected = np.clip(df["Projected"].to_numpy(dtype=float), 0.1, None)
+    ownership = np.clip(df["ProjOwn"].to_numpy(dtype=float), 0.0, None)
+    current_ceiling = np.clip(df["Ceiling"].to_numpy(dtype=float), 0.1, None)
+
+    bonuses = np.zeros(n, dtype=float)
+    empirical_ceiling = current_ceiling.copy()
+    details: Dict[str, Dict[str, float]] = {}
+
+    for i in range(n):
+        sb = _salary_bucket(float(salaries[i]))
+        ob = _own_bucket(float(ownership[i]))
+        rb = _ratio_bucket(float(current_ceiling[i] / max(projected[i], 1e-6)))
+
+        stat = by_bin.get((sb, ob, rb))
+        if not stat or stat["n"] < 40:
+            stat = by_bin_fallback.get((sb, ob))
+
+        rate = 0.0
+        mag = 0.0
+        if stat and stat["n"] > 0:
+            rate = float(stat["surprise"] / stat["n"])
+            mag = float(stat["mag_sum"] / max(stat["surprise"], 1.0))
+
+        uniq = float(np.clip(10.0 / max(ownership[i], 1.0), 0.25, 4.0))
+        raw = rate * mag * uniq
+        bonuses[i] = float(np.clip(gpp_strength * raw, -0.5, 4.0))
+
+        name_n = normalize_name(str(names[i])).strip().lower()
+        hist = sorted(per_player_actuals.get(name_n, []), reverse=True)
+        if hist:
+            k = min(3, len(hist))
+            emp = float(np.mean(hist[:k]))
+            empirical_ceiling[i] = max(current_ceiling[i], emp)
+
+        details[str(names[i])] = {
+            "surprise_rate": round(rate, 4),
+            "surprise_mag": round(mag, 3),
+            "uniqueness": round(uniq, 3),
+            "bonus": round(float(bonuses[i]), 3),
+        }
+
+    return bonuses, empirical_ceiling, details
 
 
 def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
@@ -1481,6 +1691,135 @@ def lineup_to_slot_assignment(
     return {slot: slot_to_name.get(slot, "") for slot in ROSTER_SLOTS}
 
 
+
+
+# ============================================================
+# SURPRISE SCORE ENGINE (Phase 2)
+# Empirical surprise rates from backtest data + archetype lookup
+# ============================================================
+
+def get_salary_tier(salary: float) -> str:
+    """Classify player into salary tier for surprise lookup."""
+    if salary < 4500:
+        return 'punt'
+    elif salary < 6500:
+        return 'mid'
+    elif salary < 9000:
+        return 'himid'
+    else:
+        return 'stud'
+
+
+def get_ceil_proj_ratio_tier(ceil_proj_ratio: float) -> str:
+    """Classify ceiling/projection ratio tier for surprise lookup."""
+    if ceil_proj_ratio < 1.3:
+        return 'tight'
+    elif ceil_proj_ratio < 1.8:
+        return 'moderate'
+    else:
+        return 'wide'
+
+
+def get_archetype_key(salary: float, ceiling: float, projected: float,
+                      cascade_active: bool, hotcold_pct: float) -> tuple:
+    """Build archetype key for surprise table lookup.
+
+    Returns (salary_tier, ceil_proj_ratio, cascade_active, hot_cold)
+    """
+    ceil_proj = ceiling / max(projected, 0.1)
+    sal_tier = get_salary_tier(salary)
+    cpr_tier = get_ceil_proj_ratio_tier(ceil_proj)
+    hot_cold = 'hot' if hotcold_pct > 10 else ('cold' if hotcold_pct < -10 else 'neutral')
+    return (sal_tier, cpr_tier, bool(cascade_active), hot_cold)
+
+
+def build_surprise_table(db_path: str) -> Dict[tuple, Tuple[float, float, int]]:
+    """Build surprise rate lookup table from backtest data.
+
+    Groups 38K player-games into archetypes and computes:
+      - surprise_rate: % of games where actual > projected * 1.3
+      - avg_surprise_magnitude: avg (actual - projected) when surprised
+      - sample_size: number of observations
+
+    Returns dict keyed by (salary_tier, ceil_proj_ratio, cascade_active, hot_cold)
+    -> (surprise_rate, avg_magnitude, n)
+
+    cascade_active and hot_cold are not in the DB; we apply multipliers
+    on top of the (salary_tier, ceil_proj_ratio) base rates.
+    """
+    import sqlite3
+
+    result: Dict[tuple, Tuple[float, float, int]] = {}
+    db = Path(db_path)
+    if not db.exists():
+        return result
+
+    try:
+        conn = sqlite3.connect(str(db))
+        rows = conn.execute("""
+            SELECT
+              CASE WHEN salary < 4500 THEN 'punt'
+                   WHEN salary < 6500 THEN 'mid'
+                   WHEN salary < 9000 THEN 'himid'
+                   ELSE 'stud' END as sal_tier,
+              CASE WHEN CAST(ceiling AS REAL)/MAX(CAST(projected AS REAL),0.1) < 1.3 THEN 'tight'
+                   WHEN CAST(ceiling AS REAL)/MAX(CAST(projected AS REAL),0.1) < 1.8 THEN 'moderate'
+                   ELSE 'wide' END as cpr_tier,
+              COUNT(*) as n,
+              AVG(CASE WHEN actual_fp > projected*1.3 THEN 1.0 ELSE 0.0 END) as surprise_rate,
+              AVG(CASE WHEN actual_fp > projected*1.3 THEN actual_fp - projected ELSE NULL END) as avg_surplus
+            FROM backtest
+            WHERE projected > 0 AND actual_fp IS NOT NULL
+            GROUP BY sal_tier, cpr_tier
+        """).fetchall()
+        conn.close()
+
+        for sal_tier, cpr_tier, n, s_rate, avg_surplus in rows:
+            if s_rate is None:
+                s_rate = 0.1
+            if avg_surplus is None:
+                avg_surplus = 5.0
+            base_rate = float(s_rate)
+            base_mag = float(avg_surplus)
+
+            # Generate all combinations with cascade/hot_cold multipliers
+            # Cascade active: injury replacement → ~30% higher surprise rate
+            # Hot: momentum → 10% higher rate; Cold: -10% rate
+            for cascade in (False, True):
+                cascade_mult = 1.3 if cascade else 1.0
+                for hot_cold in ('hot', 'neutral', 'cold'):
+                    hc_mult = 1.1 if hot_cold == 'hot' else (0.9 if hot_cold == 'cold' else 1.0)
+                    final_rate = min(base_rate * cascade_mult * hc_mult, 0.70)
+                    result[(sal_tier, cpr_tier, cascade, hot_cold)] = (
+                        final_rate, base_mag, n
+                    )
+    except Exception:
+        pass
+
+    return result
+
+
+def compute_empirical_ceiling(projected: float, ceiling: float, salary: float,
+                               cascade_active: bool, hotcold_pct: float,
+                               surprise_table: Dict[tuple, Tuple[float, float, int]]) -> float:
+    """Compute empirical ceiling using surprise rate table.
+
+    empirical_ceiling = projected + (surprise_rate * avg_magnitude * 3.0)
+    The 3.0 multiplier represents ~97th percentile outcome.
+    Floor: never go below LineStar's ceiling.
+    """
+    ceil_proj = ceiling / max(projected, 0.1)
+    sal_tier = get_salary_tier(salary)
+    cpr_tier = get_ceil_proj_ratio_tier(ceil_proj)
+    hot_cold = 'hot' if hotcold_pct > 10 else ('cold' if hotcold_pct < -10 else 'neutral')
+    key = (sal_tier, cpr_tier, bool(cascade_active), hot_cold)
+
+    surprise_rate, avg_magnitude, _ = surprise_table.get(key, (0.15, 8.0, 0))
+    empirical = projected + (surprise_rate * avg_magnitude * 3.0)
+    return max(empirical, ceiling)  # never go below LineStar ceiling
+
+
+
 def build_gpp_lineups(
     df: pd.DataFrame,
     outcomes: np.ndarray,
@@ -1491,6 +1830,9 @@ def build_gpp_lineups(
     max_team: int,
     rng: np.random.Generator,
     candidate_count: int = 15000,
+    archetypes: Optional[List[LineupArchetype]] = None,
+    prior_lineups: Optional[List[Dict[str, object]]] = None,
+    surprise_score_arr: Optional[np.ndarray] = None,
 ) -> List[Dict[str, object]]:
     print("\n=== PHASE 8: Lineup Builder ===")
     n_players = len(df)
@@ -1512,6 +1854,28 @@ def build_gpp_lineups(
 
     ceiling_ratio = ceiling / np.clip(projected, 1e-6, None)
     slate_breaker_mask = (proj_own < 10.0) & (ceiling_ratio > 1.2)
+    ultra_leverage_mask = (proj_own < 5.0) & (ceiling > 35.0)
+    dnp_hard_filter = (
+        (hotcold_flag == "cold")
+        & (df["HotCold_Pct"].to_numpy(dtype=float) <= -40.0)
+        & (salaries < 4000.0)
+    )
+
+    # 1A: DNP Filter — hard exclude cold+cheap players (DNP/injury risk)
+    # HotCold_Pct <= -40 AND salary <= $4000 → historically score 0.0 FP
+    hotcold_pct_arr = df["HotCold_Pct"].to_numpy(dtype=float)
+    dnp_mask = (hotcold_pct_arr <= -40.0) & (salaries <= 4000.0)
+    dnp_count = int(dnp_mask.sum())
+    if dnp_count > 0:
+        dnp_names = [str(names[i]) for i in range(n_players) if dnp_mask[i]]
+        print(f"  ⛔ DNP Filter: excluding {dnp_count} high-risk players: {', '.join(dnp_names)}")
+
+    # 1C: Low-own + ceiling leverage mask (at least 1 per lineup)
+    leverage_play_mask = (proj_own < 5.0) & (ceiling > 35.0)
+    n_leverage_plays = int(leverage_play_mask.sum())
+    if n_leverage_plays == 0:
+        print(f"  ⚠️  No leverage plays qualify (own<5%, ceil>35). Relaxing to own<8%, ceil>30.")
+        leverage_play_mask = (proj_own < 8.0) & (ceiling > 30.0)
 
     hot_boost = np.ones(n_players, dtype=float)
     hot_boost[hotcold_flag == "hot"] = 1.15
@@ -1523,23 +1887,23 @@ def build_gpp_lineups(
     floor_mult = np.clip(1.0 + (0.35 * floor_reliability), 0.75, 1.35)
 
     weights = optimal_component * leverage_component * hot_boost * floor_mult
+    # 1A: Zero out DNP candidates entirely from candidate pool
+    weights[dnp_mask] = 0.0
     if float(weights.sum()) <= 0:
         weights = np.clip(projected, 0.1, None)
+        weights[dnp_mask] = 0.0
     weights = weights / weights.sum()
 
-    valid_candidates: Dict[Tuple[int, ...], Dict[str, object]] = {}
+    # ---- PHASE 1: Generate shared candidate pool (no archetype constraints) ----
+    raw_candidates: List[Dict[str, object]] = []
 
     for _ in range(candidate_count):
         lineup = tuple(sorted(int(i) for i in rng.choice(n_players, size=8, replace=False, p=weights)))
-        if lineup in valid_candidates:
-            continue
-
+        
         lineup_arr = np.array(lineup, dtype=int)
-
         salary_total = float(salaries[lineup_arr].sum())
         if salary_total < min_salary or salary_total > salary_cap:
             continue
-
         if len(set(game_keys[lineup_arr])) < 2:
             continue
 
@@ -1551,8 +1915,13 @@ def build_gpp_lineups(
         pair_count = teammate_pairs_count(lineup_teams)
         if pair_count < 1:
             continue
+        if np.any(dnp_hard_filter[lineup_arr]):
+            continue
 
         if not np.any(slate_breaker_mask[lineup_arr]):
+            continue
+
+        if not np.any(ultra_leverage_mask[lineup_arr]):
             continue
 
         assignment = assigner.assignment(lineup)
@@ -1560,87 +1929,209 @@ def build_gpp_lineups(
             continue
 
         base_projection = float(projected[lineup_arr].sum())
-        
-        # Deep stack bonus: 4th teammate correlates at +0.730 with stack
-        # vs bring-back at only +0.326. Reward deeper same-team stacks.
+
+        # Compute reusable scoring components
         lineup_team_list = [str(t) for t in teams[lineup_arr]]
         team_counts_score = Counter(lineup_team_list)
         max_stack_depth = max(team_counts_score.values()) if team_counts_score else 0
-        
-        # Base correlation bonus from pairs
-        correlation_bonus = 1.0 + (0.03 * pair_count)
-        
-        # Deep stack multiplier: 3-stack = 1.02, 4-stack = 1.05
-        # (validated: 4th teammate has 2.2x correlation with stack vs bring-back)
+
+        correlation_base = 1.0 + (0.03 * pair_count)
         if max_stack_depth >= 4:
-            correlation_bonus *= 1.05
+            correlation_base *= 1.05
         elif max_stack_depth >= 3:
-            correlation_bonus *= 1.02
-        
-        # Anti-bring-back: count opposing team players in same game
+            correlation_base *= 1.02
+
         lineup_games = [str(g) for g in game_keys[lineup_arr]]
         bring_back_count = 0
         for gi in range(len(lineup_arr)):
             for gj in range(gi + 1, len(lineup_arr)):
                 if lineup_games[gi] == lineup_games[gj] and lineup_team_list[gi] != lineup_team_list[gj]:
                     bring_back_count += 1
-        
-        # Small penalty for each bring-back pair (data: negative correlation -0.13)
         bringback_penalty = 1.0 - (0.01 * bring_back_count)
-        
+
         leverage_bonus = 1.0 + (float(np.maximum(leverage[lineup_arr], 0.0).sum()) / 500.0)
         floor_bonus = 1.0 + (0.25 * float(np.clip(floor_reliability[lineup_arr], 0.0, 1.0).mean()))
-        gpp_score = base_projection * correlation_bonus * bringback_penalty * leverage_bonus * floor_bonus
+        ceiling_ratio_avg = float(np.mean(ceiling[lineup_arr] / np.clip(projected[lineup_arr], 1e-6, None)))
+        ceiling_bonus = 1.0 + (0.15 * (ceiling_ratio_avg - 1.0))
+        avg_own = float(proj_own[lineup_arr].mean())
 
-        valid_candidates[lineup] = {
+        # Punt/mid counts for archetype filtering
+        lineup_sals = salaries[lineup_arr]
+        punt_count = int(np.sum(lineup_sals < 4000))
+        mid_count = int(np.sum((lineup_sals >= 5500) & (lineup_sals < 9500)))
+        stud_count = int(np.sum(lineup_sals >= 9000))
+        hi_mid_count = int(np.sum((lineup_sals >= 6500) & (lineup_sals < 9000)))
+
+        # 1C: Leverage play constraint — lineup must include ≥1 low-own/high-ceiling player
+        has_leverage_play = bool(np.any(leverage_play_mask[lineup_arr]))
+
+        # 2C: Per-player surprise scores → lineup-level surprise component
+        # surprise_score_arr is precomputed per-player (passed in or available in closure)
+        if surprise_score_arr is not None:
+            lineup_surprise = float(np.mean(surprise_score_arr[lineup_arr]))
+        else:
+            lineup_surprise = 0.5  # neutral fallback
+
+        raw_candidates.append({
             "lineup": lineup,
             "salary": int(round(salary_total)),
             "projected": base_projection,
             "pair_count": int(pair_count),
-            "gpp_score": float(gpp_score),
             "assignment": assignment,
-        }
+            # Scoring components (reusable across archetypes)
+            "correlation_base": correlation_base,
+            "bringback_penalty": bringback_penalty,
+            "leverage_bonus": leverage_bonus,
+            "floor_bonus": floor_bonus,
+            "ceiling_bonus": ceiling_bonus,
+            # Filter properties
+            "max_stack_depth": max_stack_depth,
+            "punt_count": punt_count,
+            "mid_count": mid_count,
+            "stud_count": stud_count,
+            "hi_mid_count": hi_mid_count,
+            "avg_own": avg_own,
+            "has_leverage_play": has_leverage_play,
+            "surprise_component": lineup_surprise,
+        })
 
-    print(f"Generated {candidate_count:,} candidates | valid unique={len(valid_candidates):,}")
+    # Deduplicate
+    seen = set()
+    candidates = []
+    for c in raw_candidates:
+        if c["lineup"] not in seen:
+            seen.add(c["lineup"])
+            candidates.append(c)
 
-    sorted_candidates = sorted(valid_candidates.values(), key=lambda x: float(x["gpp_score"]), reverse=True)
+    print(f"Generated {candidate_count:,} candidates | valid unique={len(candidates):,}")
 
-    selected: List[Dict[str, object]] = []
-    for cand in sorted_candidates:
-        lineup_set = set(cand["lineup"])
-        diverse = True
-        for chosen in selected:
-            overlap = len(lineup_set & set(chosen["lineup"]))
-            if overlap > 5:  # differ by at least 3 players.
-                diverse = False
-                break
-        if not diverse:
-            continue
+    # ---- PHASE 2: Score and select per archetype ----
+    if not archetypes:
+        archetypes = [LineupArchetype(name="default", label="DEFAULT")]
 
-        lineup_arr = np.array(cand["lineup"], dtype=int)
-        totals = outcomes[:, lineup_arr].sum(axis=1)
-        p300 = float((totals > 300).mean() * 100.0)
-        p350 = float((totals > 350).mean() * 100.0)
-        lineup_names = [str(names[i]) for i in lineup_arr]
-        lineup_teams = [str(teams[i]) for i in lineup_arr]
+    all_selected: List[Dict[str, object]] = list(prior_lineups or [])
+    result_lineups: List[Dict[str, object]] = []
 
-        entry = {
-            "lineup": cand["lineup"],
-            "players": lineup_names,
-            "salary": int(cand["salary"]),
-            "projected": float(cand["projected"]),
-            "gpp_score": float(cand["gpp_score"]),
-            "p_gt_300": p300,
-            "p_gt_350": p350,
-            "stack": stack_summary(lineup_teams),
-            "slot_assignment": lineup_to_slot_assignment(cand["lineup"], cand["assignment"], names),
-        }
-        selected.append(entry)
-        if len(selected) >= num_lineups:
-            break
+    for arch in archetypes:
+        # Filter candidates by archetype constraints
+        arch_pool = []
+        for c in candidates:
+            if c["punt_count"] > arch.max_punts:
+                continue
+            if c["mid_count"] < arch.min_mid_salary:
+                continue
+            if c["max_stack_depth"] < arch.min_stack_depth:
+                continue
+            if c["stud_count"] < arch.min_studs:
+                continue
+            if c["hi_mid_count"] < arch.min_hi_mid:
+                continue
+            if c["avg_own"] > arch.max_ownership_avg:
+                continue
+            # 1C: Min Ownership Guarantee — lineup must have ≥1 player: own<5%, ceil>35
+            if not c.get("has_leverage_play", True):
+                continue
 
-    print(f"Selected lineups after diversity filter: {len(selected)}")
-    return selected
+            # Score with archetype weights
+            lw = arch.leverage_weight
+            cw = arch.correlation_weight
+            fw = arch.floor_weight
+            cew = arch.ceiling_weight
+            gpp_score = (c["projected"]
+                         * (c["correlation_base"] ** cw)
+                         * c["bringback_penalty"]
+                         * (c["leverage_bonus"] ** lw)
+                         * (c["floor_bonus"] ** fw)
+                         * (c["ceiling_bonus"] ** cew))
+
+            # 2C: Surprise Score blend
+            # Players with high surprise rate × magnitude × low ownership get a boost
+            # Neutral surprise = 0.5 (rate=0.1, mag=5, uniqueness=1.0)
+            lineup_surprise = c.get("surprise_component", 0.5)
+            surprise_weight = 0.3
+            # Normalize: scores above 0.5 (neutral) boost, below 0.5 reduce
+            surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
+            surprise_mult = max(0.7, min(1.5, surprise_mult))  # cap swing at ±30%/+50%
+            gpp_score = gpp_score * surprise_mult
+
+            arch_pool.append({**c, "gpp_score": float(gpp_score)})
+
+        if (not arch_pool) and arch.name == "thick_middle":
+            # Fallback: keep THICK_MIDDLE intent but relax hard gates for feasibility.
+            # Prevents zero-lineup failure on tight slates.
+            for c in candidates:
+                if c["punt_count"] > 2:
+                    continue
+                if c["mid_count"] < 3:
+                    continue
+                if c["max_stack_depth"] < 1:
+                    continue
+                if c["avg_own"] > arch.max_ownership_avg:
+                    continue
+                if not c.get("has_leverage_play", True):
+                    continue
+
+                lw = arch.leverage_weight
+                cw = arch.correlation_weight
+                fw = arch.floor_weight
+                cew = arch.ceiling_weight
+                gpp_score = (c["projected"]
+                             * (c["correlation_base"] ** cw)
+                             * c["bringback_penalty"]
+                             * (c["leverage_bonus"] ** lw)
+                             * (c["floor_bonus"] ** fw)
+                             * (c["ceiling_bonus"] ** cew))
+
+                lineup_surprise = c.get("surprise_component", 0.5)
+                surprise_weight = 0.3
+                surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
+                surprise_mult = max(0.7, min(1.5, surprise_mult))
+                gpp_score = gpp_score * surprise_mult
+
+                arch_pool.append({**c, "gpp_score": float(gpp_score)})
+
+            print(f"  {arch.label}: strict=0 → fallback={len(arch_pool):,} candidates")
+
+        arch_pool.sort(key=lambda x: float(x["gpp_score"]), reverse=True)
+        print(f"  {arch.label}: {len(arch_pool):,} candidates pass constraints")
+
+        # Select best lineup with diversity against all prior selections
+        for cand in arch_pool:
+            lineup_set = set(cand["lineup"])
+            diverse = True
+            for prior in all_selected:
+                overlap = len(lineup_set & set(prior["lineup"]))
+                if overlap > arch.max_overlap:
+                    diverse = False
+                    break
+            if not diverse:
+                continue
+
+            lineup_arr = np.array(cand["lineup"], dtype=int)
+            totals = outcomes[:, lineup_arr].sum(axis=1)
+            p300 = float((totals > 300).mean() * 100.0)
+            p350 = float((totals > 350).mean() * 100.0)
+            lineup_names = [str(names[i]) for i in lineup_arr]
+            lineup_teams_out = [str(teams[i]) for i in lineup_arr]
+
+            entry = {
+                "lineup": cand["lineup"],
+                "players": lineup_names,
+                "salary": int(cand["salary"]),
+                "projected": float(cand["projected"]),
+                "gpp_score": float(cand["gpp_score"]),
+                "p_gt_300": p300,
+                "p_gt_350": p350,
+                "stack": stack_summary(lineup_teams_out),
+                "slot_assignment": lineup_to_slot_assignment(cand["lineup"], cand["assignment"], names),
+                "archetype": arch.label,
+            }
+            all_selected.append(entry)
+            result_lineups.append(entry)
+            break  # One lineup per archetype
+
+    print(f"Selected lineups after diversity filter: {len(result_lineups)}")
+    return result_lineups
 
 
 def print_lineups(lineups: Sequence[Dict[str, object]]) -> None:
@@ -1651,7 +2142,9 @@ def print_lineups(lineups: Sequence[Dict[str, object]]) -> None:
 
     for idx, lineup in enumerate(lineups, start=1):
         players = ", ".join(lineup["players"])  # type: ignore[index]
-        print(f"\nLINEUP #{idx} - GPP Score: {lineup['gpp_score']:.2f}")
+        arch_label = lineup.get("archetype", "")
+        arch_str = f" [{arch_label}]" if arch_label else ""
+        print(f"\nLINEUP #{idx}{arch_str} - GPP Score: {lineup['gpp_score']:.2f}")
         print(f"  {players}")
         print(f"\n  Salary: ${lineup['salary']:,}")
         print(f"  Projected: {lineup['projected']:.1f} pts")
@@ -1791,6 +2284,59 @@ def main() -> int:
     # Phase 3.5: Team dynamics — real correlations, game env, garbage traps
     df, team_dynamics = run_team_dynamics_phase(df, game_env, args.gpp_strength)
 
+    # Phase 3.6: Surprise Score Engine — build empirical ceilings + per-player surprise scores
+    _db_path = str(Path(__file__).parent.parent / "data" / "stats" / "backtest.db")
+    _surprise_table = build_surprise_table(_db_path)
+    if _surprise_table:
+        print(f"\n=== PHASE 3.6: Surprise Score Engine ===")
+        print(f"  Loaded {len(_surprise_table)} archetype buckets from backtest DB")
+        # 2B: Compute empirical ceilings (replaces LineStar ceiling for Monte Carlo)
+        _cascade_bonus = df["CascadeBonus"].to_numpy(dtype=float) if "CascadeBonus" in df.columns else np.zeros(len(df))
+        _hotcold_pct = df["HotCold_Pct"].to_numpy(dtype=float)
+        _emp_ceilings = np.array([
+            compute_empirical_ceiling(
+                float(df["Projected"].iloc[i]),
+                float(df["Ceiling"].iloc[i]),
+                float(df["Salary"].iloc[i]),
+                bool(_cascade_bonus[i] > 0),
+                float(_hotcold_pct[i]),
+                _surprise_table,
+            )
+            for i in range(len(df))
+        ])
+        df["EmpiricalCeiling"] = _emp_ceilings
+        avg_boost = float((_emp_ceilings - df["Ceiling"].to_numpy(dtype=float)).mean())
+        print(f"  Empirical ceiling avg boost: +{avg_boost:.1f} FP above LineStar")
+
+        # 2C: Per-player surprise scores for lineup scoring
+        _proj_own = df["ProjOwn"].to_numpy(dtype=float)
+        _projected = df["Projected"].to_numpy(dtype=float)
+        _surprise_scores = np.zeros(len(df), dtype=float)
+        for i in range(len(df)):
+            _key = get_archetype_key(
+                float(df["Salary"].iloc[i]),
+                float(df["Ceiling"].iloc[i]),
+                float(_projected[i]),
+                bool(_cascade_bonus[i] > 0),
+                float(_hotcold_pct[i]),
+            )
+            _s_rate, _s_mag, _ = _surprise_table.get(_key, (0.1, 5.0, 0))
+            _uniqueness = max(0.5, 15.0 / max(float(_proj_own[i]), 0.5))
+            _surprise_scores[i] = _s_rate * _s_mag * _uniqueness
+        df["SurpriseScore"] = _surprise_scores
+        # Convert raw surprise score into bounded FP-equivalent leverage bonus
+        _s_norm = np.maximum(np.percentile(_surprise_scores, 75), 1e-6)
+        df["SurpriseBonus"] = np.clip((_surprise_scores / _s_norm), 0.0, 2.0) * args.gpp_strength
+        print(f"  Surprise scores: min={_surprise_scores.min():.2f} max={_surprise_scores.max():.2f} "
+              f"mean={_surprise_scores.mean():.2f}")
+        # Replace df Ceiling with empirical for Monte Carlo
+        df["Ceiling"] = _emp_ceilings
+    else:
+        print("  ⚠️  Surprise table empty — DB not found, using LineStar ceilings")
+        _surprise_scores = None
+        df["SurpriseScore"] = np.zeros(len(df), dtype=float)
+        df["SurpriseBonus"] = np.zeros(len(df), dtype=float)
+
     outcomes, summary = run_correlated_simulations(df, args.sims, rng)
     df = df.copy()
     df["SimMean"] = summary[0]
@@ -1822,6 +2368,11 @@ def main() -> int:
     df["OptimalPct"] = optimal_pct
     floor_ratio = df["Floor"].to_numpy(dtype=float) / np.clip(df["Projected"].to_numpy(dtype=float), 1.0, None)
     floor_reliability = np.clip((floor_ratio - 0.45) / 0.45, 0.0, 1.0)
+    dnp_hard_filter = (
+        (df["HotCold_Flag"].to_numpy(dtype=str) == "cold")
+        & (df["HotCold_Pct"].to_numpy(dtype=float) <= -40.0)
+        & (df["Salary"].to_numpy(dtype=float) < 4000.0)
+    )
     # Data-driven ownership leverage from backtest analysis (34K player-games)
     own_leverage = compute_ownership_leverage(
         salaries=df["Salary"].to_numpy(dtype=float),
@@ -1839,8 +2390,10 @@ def main() -> int:
     df["PACEdge"] = pac_edge
     matched_pac = sum(1 for v in pac_edge if v != 0)
 
-    # Garbage time trap penalty: reduce leverage for known garbage time beneficiaries
-    garbage_penalty = np.where(df["GarbageTrap"].to_numpy(), -3.0 * args.gpp_strength, 0.0)
+    # Garbage time trap penalty: reduce leverage weight by 50% (1B: conditional, not full suppress).
+    # This prevents the Queta problem — player stays available for lineup construction,
+    # ceiling access is intact, but leverage bonus is halved.
+    garbage_penalty = np.where(df["GarbageTrap"].to_numpy(), -1.5 * args.gpp_strength, 0.0)
     
     # Game environment ceiling adjustment
     env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
@@ -1851,8 +2404,23 @@ def main() -> int:
     # Defensive sieve bonus
     sieve = df["SieveBonus"].to_numpy(dtype=float) if "SieveBonus" in df.columns else np.zeros(len(df))
     
+    if np.any(dnp_hard_filter):
+        outcomes[:, dnp_hard_filter] = 0.0
+        optimal_pct[dnp_hard_filter] = 0.0
+
     df["GarbagePenalty"] = garbage_penalty
-    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge + garbage_penalty + env_adj + cascade + sieve
+    df["DNPHardFilter"] = dnp_hard_filter
+    df["Leverage"] = (
+        (df["OptimalPct"] - df["ProjOwn"])
+        + (18.0 * floor_reliability)
+        + own_leverage
+        + pac_edge
+        + garbage_penalty
+        + env_adj
+        + cascade
+        + sieve
+        + df["SurpriseBonus"].to_numpy(dtype=float)
+    )
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
     print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
@@ -1893,6 +2461,25 @@ def main() -> int:
     print_sim_cards(df)
     leverage_plays, _slate_breakers, _must_haves = print_gpp_sections(df)
 
+    # Determine archetypes based on mode + strategy
+    if args.mode == "cash":
+        arch_list = [CASH_ARCHETYPE] * args.num_lineups
+        print(f"\n  Mode: CASH — building {args.num_lineups} floor-first lineups")
+    elif args.strategy == "single":
+        # v1 behavior: all lineups use THICK_MIDDLE (single-pool scoring), diversity from overlap filter
+        v1_arch = GPP_ARCHETYPES[0]  # THICK_MIDDLE = primary archetype
+        arch_list = [v1_arch] * args.num_lineups
+        print(f"\n  Mode: GPP | Strategy: SINGLE — {args.num_lineups} lineups, v1-style (best from one pool)")
+    else:
+        # Multi-archetype: cycle through for genuine diversity
+        arch_list = []
+        for i in range(args.num_lineups):
+            arch_list.append(GPP_ARCHETYPES[i % len(GPP_ARCHETYPES)])
+        arch_names = [a.label for a in arch_list]
+        print(f"\n  Mode: GPP | Strategy: MULTI — archetypes: {', '.join(arch_names)}")
+
+    # Build all lineups from a shared candidate pool
+    # Each archetype scores/filters the same pool differently
     lineups = build_gpp_lineups(
         df=df,
         outcomes=outcomes,
@@ -1902,7 +2489,9 @@ def main() -> int:
         min_salary=args.min_salary,
         max_team=max_team,
         rng=rng,
-        candidate_count=15000,
+        candidate_count=20000,  # larger pool shared across archetypes
+        archetypes=arch_list,
+        surprise_score_arr=_surprise_scores,
     )
     print_lineups(lineups)
 
