@@ -1819,6 +1819,72 @@ def compute_empirical_ceiling(projected: float, ceiling: float, salary: float,
     return max(empirical, ceiling)  # never go below LineStar ceiling
 
 
+def compute_proj_l5_multipliers(
+    names: np.ndarray,
+    projected: np.ndarray,
+    db_path: str,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute projection-vs-L5 pricing-lag multipliers.
+
+    Signal from MVP analysis:
+      proj/L5 < 0.70 => +40%
+      proj/L5 < 0.85 => +20%
+      proj/L5 > 1.15 => -15%
+    """
+    import sqlite3
+
+    n = len(names)
+    mult = np.ones(n, dtype=float)
+    l5_vals = np.full(n, np.nan, dtype=float)
+
+    db = Path(db_path)
+    if not db.exists() or n == 0:
+        return mult, l5_vals
+
+    try:
+        conn = sqlite3.connect(str(db))
+        rows = conn.execute(
+            """
+            SELECT name, AVG(actual_fp) AS l5_avg
+            FROM (
+              SELECT name, actual_fp,
+                     ROW_NUMBER() OVER (PARTITION BY name ORDER BY period_date DESC, id DESC) AS rn
+              FROM backtest
+              WHERE actual_fp IS NOT NULL
+            )
+            WHERE rn <= 5
+            GROUP BY name
+            """
+        ).fetchall()
+        conn.close()
+
+        lookup: Dict[str, float] = {}
+        for name, l5 in rows:
+            if l5 is None:
+                continue
+            lookup[normalize_name(str(name)).strip().lower()] = float(l5)
+
+        for i in range(n):
+            nm = normalize_name(str(names[i])).strip().lower()
+            l5 = lookup.get(nm)
+            if l5 is None or l5 <= 0:
+                continue
+            l5_vals[i] = l5
+            ratio = float(projected[i] / max(l5, 1e-6))
+            if ratio < 0.70:
+                mult[i] = 1.40
+            elif ratio < 0.85:
+                mult[i] = 1.20
+            elif ratio > 1.15:
+                mult[i] = 0.85
+            else:
+                mult[i] = 1.00
+    except Exception:
+        return np.ones(n, dtype=float), np.full(n, np.nan, dtype=float)
+
+    return mult, l5_vals
+
+
 
 def build_gpp_lineups(
     df: pd.DataFrame,
@@ -1947,7 +2013,8 @@ def build_gpp_lineups(
             for gj in range(gi + 1, len(lineup_arr)):
                 if lineup_games[gi] == lineup_games[gj] and lineup_team_list[gi] != lineup_team_list[gj]:
                     bring_back_count += 1
-        bringback_penalty = 1.0 - (0.01 * bring_back_count)
+        # Bring-back tax removed: no same-game opponent requirement/penalty
+        bringback_penalty = 1.0
 
         leverage_bonus = 1.0 + (float(np.maximum(leverage[lineup_arr], 0.0).sum()) / 500.0)
         floor_bonus = 1.0 + (0.25 * float(np.clip(floor_reliability[lineup_arr], 0.0, 1.0).mean()))
@@ -2323,6 +2390,28 @@ def main() -> int:
             _s_rate, _s_mag, _ = _surprise_table.get(_key, (0.1, 5.0, 0))
             _uniqueness = max(0.5, 15.0 / max(float(_proj_own[i]), 0.5))
             _surprise_scores[i] = _s_rate * _s_mag * _uniqueness
+
+        # Pricing-lag multiplier from MVP analysis (proj/L5 signal)
+        _l5_mult, _l5_vals = compute_proj_l5_multipliers(
+            names=df["Name"].to_numpy(dtype=str),
+            projected=_projected,
+            db_path=_db_path,
+        )
+        _surprise_scores = _surprise_scores * _l5_mult
+
+        _proj_l5_ratio = np.ones(len(df), dtype=float)
+        _has_l5 = ~np.isnan(_l5_vals)
+        _proj_l5_ratio[_has_l5] = _projected[_has_l5] / np.clip(_l5_vals[_has_l5], 1e-6, None)
+        df["L5AvgFP"] = _l5_vals
+        df["ProjL5Ratio"] = _proj_l5_ratio
+        df["L5Multiplier"] = _l5_mult
+
+        _u40 = int(np.sum(_l5_mult >= 1.39))
+        _u20 = int(np.sum((_l5_mult >= 1.19) & (_l5_mult < 1.39)))
+        _dn = int(np.sum(_l5_mult <= 0.86))
+        if (_u40 + _u20 + _dn) > 0:
+            print(f"  L5 pricing-lag multipliers: +40%={_u40}, +20%={_u20}, -15%={_dn}")
+
         df["SurpriseScore"] = _surprise_scores
         # Convert raw surprise score into bounded FP-equivalent leverage bonus
         _s_norm = np.maximum(np.percentile(_surprise_scores, 75), 1e-6)
