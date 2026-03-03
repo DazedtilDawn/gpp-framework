@@ -1747,7 +1747,19 @@ def main() -> int:
     start = time.perf_counter()
     rng = np.random.default_rng(42)
 
-    # Phase 0: Slate coverage validation — ensure all players matched in our DBs
+    # Phase 0: Roster refresh + Slate coverage validation
+    print("\n=== PHASE 0: Pre-Flight Checks ===")
+    
+    # 0a: Refresh NBA rosters (catches trades, callups, 10-day contracts)
+    try:
+        from roster_refresh import refresh_rosters
+        refresh_rosters(verbose=True)
+    except ImportError:
+        pass
+    except Exception as e:
+        print(f"  ⚠️  Roster refresh failed: {e} — using cached data")
+    
+    # 0b: Validate slate coverage — ensure all players matched in our DBs
     try:
         from slate_validator import validate_slate
         coverage = validate_slate(args.csv_path, verbose=True)
@@ -1755,7 +1767,7 @@ def main() -> int:
             print(f"  ⚠️  Continuing with {len(coverage['unresolved'])} unresolved players — "
                   "they'll miss PAC/cascade/sieve signals")
     except ImportError:
-        pass  # validator not available, skip Phase 0
+        pass
     except Exception as e:
         print(f"  ⚠️  Slate validator error: {e} — continuing without validation")
 
