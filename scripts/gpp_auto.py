@@ -587,6 +587,109 @@ def compute_slate_size_multiplier(n_players: int) -> float:
         return 0.9    # huge slate: slightly less contrarian value
 
 
+
+def compute_defensive_sieve(
+    names: np.ndarray, teams: np.ndarray, games: np.ndarray,
+    positions: np.ndarray, gpp_strength: float = 0.3,
+) -> Tuple[np.ndarray, Dict[str, Dict]]:
+    """Compute defensive sieve bonus based on opponent quality.
+    
+    Uses position-specific defensive weakness data from 38K backtest records.
+    Players facing sieve defenses at their specific position get boosted.
+    
+    Returns (bonus_array, sieve_details).
+    """
+    import sqlite3
+    from pathlib import Path
+    
+    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    n = len(names)
+    bonus = np.zeros(n, dtype=float)
+    details = {}
+    
+    if not db_path.exists():
+        return bonus, details
+    
+    try:
+        db = sqlite3.connect(str(db_path))
+        
+        # Build position-specific defensive surplus from backtest
+        rows = db.execute("""
+            SELECT name, team, game, actual_fp, projected, position
+            FROM backtest
+            WHERE projected > 0 AND actual_fp > 0 AND game IS NOT NULL AND game != ''
+        """).fetchall()
+        
+        from collections import defaultdict
+        pos_def = defaultdict(lambda: defaultdict(list))
+        
+        for name_r, team_r, game_r, fp, proj, pos in rows:
+            if '@' not in game_r:
+                continue
+            teams_part = game_r.split(' ')[0]
+            parts = teams_part.split('@')
+            if len(parts) != 2:
+                continue
+            away, home = parts
+            opp = home if team_r == away else (away if team_r == home else None)
+            if opp and pos:
+                base_pos = pos.split('/')[0] if '/' in pos else pos
+                if base_pos in ('PG', 'SG', 'SF', 'PF', 'C'):
+                    pos_def[base_pos][opp].append(fp - proj)
+        
+        # Compute position-specific defensive sieve multipliers
+        sieve_map = {}
+        for pos in ('PG', 'SG', 'SF', 'PF', 'C'):
+            for team, surpluses in pos_def[pos].items():
+                if len(surpluses) >= 20:
+                    avg_surplus = float(np.mean(surpluses))
+                    sieve_map[(pos, team)] = avg_surplus
+        
+        db.close()
+        
+        # Apply to slate players
+        _names = np.atleast_1d(np.asarray(names))
+        _teams = np.atleast_1d(np.asarray(teams))
+        _games = np.atleast_1d(np.asarray(games))
+        _positions = np.atleast_1d(np.asarray(positions))
+        
+        for i in range(n):
+            game_str = str(_games[i])
+            team_str = str(_teams[i])
+            pos_str = str(_positions[i]).split('/')[0] if '/' in str(_positions[i]) else str(_positions[i])
+            
+            # Parse opponent
+            if '@' not in game_str:
+                continue
+            teams_part = game_str.split(' ')[0]
+            parts = teams_part.split('@')
+            if len(parts) != 2:
+                continue
+            away, home = parts
+            opp = home if team_str == away else (away if team_str == home else None)
+            
+            if opp and pos_str in ('PG', 'SG', 'SF', 'PF', 'C'):
+                surplus = sieve_map.get((pos_str, opp), 0)
+                # Scale: +2.5 surplus (worst defense) → +0.75 FP bonus
+                # -1.0 surplus (best defense) → -0.30 FP penalty
+                scaled = surplus * 0.3 * gpp_strength
+                bonus[i] = scaled
+                
+                if abs(scaled) >= 0.15:
+                    details[str(_names[i])] = {
+                        'opponent': opp,
+                        'position': pos_str,
+                        'def_surplus': round(surplus, 1),
+                        'bonus': round(scaled, 2),
+                        'rating': '🎯 SIEVE' if surplus > 1.5 else ('🛡️ TOUGH' if surplus < -0.5 else '📊 AVG')
+                    }
+    
+    except Exception as e:
+        print(f"  Defensive sieve error: {e}")
+    
+    return bonus, details
+
+
 def compute_team_dynamics(
     names: np.ndarray, teams: np.ndarray, games: np.ndarray,
     salaries: np.ndarray, projections: np.ndarray,
@@ -884,6 +987,24 @@ def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: floa
         projections=df["Projected"].to_numpy(dtype=float),
         gpp_strength=effective_strength,
     )
+    
+    # Defensive sieve detection
+    sieve_bonus, sieve_details = compute_defensive_sieve(
+        names=df["Name"].to_numpy(),
+        teams=df["Team"].to_numpy(),
+        games=df["GameKey"].to_numpy(),
+        positions=df["Position"].to_numpy() if "Position" in df.columns else df["Pos"].to_numpy(),
+        gpp_strength=effective_strength,
+    )
+    df["SieveBonus"] = sieve_bonus
+    dynamics['sieve_details'] = sieve_details
+    
+    sieve_plays = [(n,d) for n,d in sieve_details.items() if d['bonus'] > 0.2]
+    sieve_fades = [(n,d) for n,d in sieve_details.items() if d['bonus'] < -0.1]
+    if sieve_plays:
+        print(f"\n  🎯 Defensive Sieve Targets (top 5):")
+        for name, d in sorted(sieve_plays, key=lambda x: x[1]['bonus'], reverse=True)[:5]:
+            print(f"    {name:<20s} vs {d['opponent']:<4s} ({d['position']}) surplus={d['def_surplus']:+.1f} → {d['bonus']:+.2f}")
     
     # Injury cascade detection
     cascade_bonus, cascade_details = compute_injury_cascade(
@@ -1631,8 +1752,11 @@ def main() -> int:
     # Injury cascade bonus
     cascade = df["CascadeBonus"].to_numpy(dtype=float) if "CascadeBonus" in df.columns else np.zeros(len(df))
     
+    # Defensive sieve bonus
+    sieve = df["SieveBonus"].to_numpy(dtype=float) if "SieveBonus" in df.columns else np.zeros(len(df))
+    
     df["GarbagePenalty"] = garbage_penalty
-    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge + garbage_penalty + env_adj + cascade
+    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge + garbage_penalty + env_adj + cascade + sieve
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
     print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
@@ -1659,13 +1783,15 @@ def main() -> int:
         env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
         garb_pen = df["GarbagePenalty"].to_numpy(dtype=float) if "GarbagePenalty" in df.columns else np.zeros(len(df))
         casc = df["CascadeBonus"].to_numpy(dtype=float) if "CascadeBonus" in df.columns else np.zeros(len(df))
+        sieve_b = df["SieveBonus"].to_numpy(dtype=float) if "SieveBonus" in df.columns else np.zeros(len(df))
         print(f"\n📊 EDGE STACK SUMMARY:")
         print(f"  Layer 1 — Ownership:    {own_leverage.min():>+5.2f} to {own_leverage.max():>+5.2f} FP")
         print(f"  Layer 2 — PAC Edge:     {pac_edge.min():>+5.2f} to {pac_edge.max():>+5.2f} FP")
         print(f"  Layer 3 — Environment:  {env_adj.min():>+5.2f} to {env_adj.max():>+5.2f} FP")
         print(f"  Layer 4 — Garbage Trap: {garb_pen.min():>+5.2f} to {garb_pen.max():>+5.2f} FP")
         print(f"  Layer 5 — Inj Cascade:  {casc.min():>+5.2f} to {casc.max():>+5.2f} FP")
-        total_edge = own_leverage + pac_edge + env_adj + garb_pen + casc
+        print(f"  Layer 6 — Def Sieve:    {sieve_b.min():>+5.2f} to {sieve_b.max():>+5.2f} FP")
+        total_edge = own_leverage + pac_edge + env_adj + garb_pen + casc + sieve_b
         print(f"  Combined max swing:     {total_edge.min():>+5.2f} to {total_edge.max():>+5.2f} FP")
 
     print_sim_cards(df)
