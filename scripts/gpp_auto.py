@@ -463,6 +463,176 @@ def compute_spread_adjustment(salaries: np.ndarray, teams: np.ndarray,
 
 
 
+
+def compute_team_dynamics(
+    names: np.ndarray, teams: np.ndarray, games: np.ndarray,
+    salaries: np.ndarray, projections: np.ndarray,
+    gpp_strength: float = 0.3
+) -> Dict[str, Dict]:
+    """Compute team-level dynamics for intelligent stacking + game environment.
+    
+    Returns dict with:
+      - team_correlations: real same-team correlation coefficients
+      - game_environments: per-game scoring environment assessment
+      - garbage_traps: known garbage-time beneficiaries to penalize
+      - stack_targets: recommended stacking targets
+    """
+    import sqlite3
+    from pathlib import Path
+    
+    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    result = {
+        'team_correlations': {},
+        'game_environments': {},
+        'garbage_traps': set(),
+        'garbage_trap_details': {},
+        'stack_targets': {},
+        'ceiling_adjustments': np.zeros(len(names), dtype=float),
+    }
+    
+    if not db_path.exists():
+        return result
+    
+    try:
+        db = sqlite3.connect(str(db_path))
+        
+        # --- REAL TEAM CORRELATIONS ---
+        # Query #1/#2 scorer correlation per team from pac_data
+        corr_rows = db.execute("""
+            WITH game_ranks AS (
+                SELECT player_name, team, game_date, actual_fp, season_avg_min,
+                       ROW_NUMBER() OVER (PARTITION BY team, game_date ORDER BY actual_fp DESC) as rank
+                FROM pac_data
+                WHERE minutes > 0 AND actual_fp > 0 AND season_avg_min >= 20
+            )
+            SELECT t1.team,
+                   GROUP_CONCAT(t1.actual_fp) as p1_fps,
+                   GROUP_CONCAT(t2.actual_fp) as p2_fps
+            FROM game_ranks t1
+            JOIN game_ranks t2 ON t1.team = t2.team AND t1.game_date = t2.game_date
+            WHERE t1.rank = 1 AND t2.rank = 2
+            GROUP BY t1.team
+            HAVING COUNT(*) >= 20
+        """).fetchall()
+        
+        for team, p1_str, p2_str in corr_rows:
+            p1 = [float(x) for x in p1_str.split(',')]
+            p2 = [float(x) for x in p2_str.split(',')]
+            if len(p1) >= 20 and len(p2) >= 20:
+                corr_val = float(np.corrcoef(p1, p2)[0][1])
+                result['team_correlations'][team] = corr_val
+        
+        # --- GARBAGE TIME TRAP DETECTION ---
+        # Players who feast in blowout wins (reserves getting inflated stats)
+        garbage_rows = db.execute("""
+            SELECT player_name, team, COUNT(*) as games,
+                   AVG(actual_fp) as avg_fp,
+                   SUM(CASE WHEN actual_fp >= 30 THEN 1 ELSE 0 END) * 100.0 / COUNT(*) as p30
+            FROM pac_data
+            WHERE game_margin > 15 AND season_avg_min < 25 AND minutes >= 15
+            GROUP BY player_name, team
+            HAVING COUNT(*) >= 5 AND AVG(actual_fp) >= 25
+        """).fetchall()
+        
+        for name, team, g_count, avg_fp, p30 in garbage_rows:
+            result['garbage_traps'].add(name)
+            result['garbage_trap_details'][name] = {
+                'team': team, 'blowout_games': g_count,
+                'blowout_avg_fp': round(avg_fp, 1), 'p30': round(p30, 1)
+            }
+        
+        # --- GAME ENVIRONMENT: team pace/scoring tendency ---
+        pace_rows = db.execute("""
+            SELECT team, AVG(actual_fp) as avg_fp,
+                   COUNT(DISTINCT game_date) as games
+            FROM pac_data
+            WHERE season_avg_min >= 20 AND minutes > 0
+            GROUP BY team
+            HAVING COUNT(DISTINCT game_date) >= 20
+        """).fetchall()
+        
+        team_pace = {}
+        for team, avg, g_count in pace_rows:
+            team_pace[team] = {'avg_fp': avg, 'games': g_count}
+        
+        db.close()
+        
+        # --- COMPUTE GAME ENVIRONMENT SCORES ---
+        # Ensure arrays are 1-D numpy arrays for safe indexing
+        _names = np.atleast_1d(np.asarray(names))
+        _teams = np.atleast_1d(np.asarray(teams))
+        _games = np.atleast_1d(np.asarray(games))
+        _projs = np.atleast_1d(np.asarray(projections, dtype=float))
+        n = int(_names.shape[0])
+        
+        game_groups = {}
+        for i in range(n):
+            game_val = str(_games[i]).strip()
+            team_val = str(_teams[i])
+            proj_val = float(_projs[i])
+            gk = game_val if game_val else team_val
+            if gk not in game_groups:
+                game_groups[gk] = {'teams': set(), 'indices': [], 'total_proj': 0.0}
+            game_groups[gk]['teams'].add(team_val)
+            game_groups[gk]['indices'].append(i)
+            game_groups[gk]['total_proj'] += proj_val
+        
+        for game_key, gg in game_groups.items():
+            total_proj = gg['total_proj']
+            
+            # Game environment score based on total projected FP
+            # Thresholds calibrated to typical NBA game outputs
+            if total_proj > 250:
+                env = 'shootout'
+                ceil_mult = 1.08
+            elif total_proj > 220:
+                env = 'high'
+                ceil_mult = 1.04
+            elif total_proj > 190:
+                env = 'average'
+                ceil_mult = 1.00
+            elif total_proj > 160:
+                env = 'low'
+                ceil_mult = 0.96
+            else:
+                env = 'grind'
+                ceil_mult = 0.92
+            
+            result['game_environments'][game_key] = {
+                'total_proj': round(total_proj, 1),
+                'environment': env,
+                'ceiling_mult': ceil_mult,
+                'teams': sorted(gg['teams']),
+            }
+            
+            # Apply ceiling adjustment to players in this game
+            adj = (ceil_mult - 1.0) * gpp_strength * 3.0
+            for idx in gg['indices']:
+                result['ceiling_adjustments'][idx] += adj
+        
+        # --- STACK TARGETS ---
+        # Best stacking candidates: high correlation + high total proj on this slate
+        for game_key, env in result['game_environments'].items():
+            for team in env['teams']:
+                corr = result['team_correlations'].get(team, 0.40)
+                # Stack score = correlation × environment multiplier
+                stack_score = corr * env['ceiling_mult']
+                # Only add if team is actually on this slate
+                if team in set(str(t) for t in _teams):
+                    result['stack_targets'][team] = {
+                        'correlation': round(corr, 3),
+                        'environment': env['environment'],
+                        'stack_score': round(stack_score, 3),
+                        'game': game_key,
+                    }
+    
+    except Exception as e:
+        print(f"  Team dynamics computation error: {e}")
+        import traceback; traceback.print_exc()
+    
+    return result
+
+
 def apply_contextual_chalk_adjustment(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, float]]]:
     projected = df["Projected"].to_numpy(dtype=float)
     ceiling = df["Ceiling"].to_numpy(dtype=float)
@@ -571,6 +741,72 @@ def summarize_game_environment(df: pd.DataFrame) -> Dict[str, Dict[str, object]]
     return out
 
 
+def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: float) -> Tuple[pd.DataFrame, Dict]:
+    """Phase 3.5: Team Dynamics — real correlations, game environment, garbage traps."""
+    print("\n=== PHASE 3.5: Team Dynamics ===")
+    
+    dynamics = compute_team_dynamics(
+        names=df["Name"].to_numpy(),
+        teams=df["Team"].to_numpy(),
+        games=df["GameKey"].to_numpy(),
+        salaries=df["Salary"].to_numpy(dtype=float),
+        projections=df["Projected"].to_numpy(dtype=float),
+        gpp_strength=gpp_strength,
+    )
+    
+    # Store team correlations on the DataFrame for Phase 4
+    df._team_correlations = dynamics['team_correlations']
+    
+    # Apply ceiling adjustments from game environment
+    df["EnvCeilAdj"] = dynamics['ceiling_adjustments']
+    
+    # Flag garbage time traps
+    trap_flags = []
+    for name in df["Name"]:
+        if str(name) in dynamics['garbage_traps']:
+            trap_flags.append(True)
+        else:
+            trap_flags.append(False)
+    df["GarbageTrap"] = trap_flags
+    
+    # --- NARRATIVE OUTPUT ---
+    # Game environments
+    envs = dynamics['game_environments']
+    if envs:
+        for gk, env in sorted(envs.items(), key=lambda x: x[1]['total_proj'], reverse=True):
+            emoji = {'shootout': '🔥', 'high': '📈', 'average': '📊', 'low': '📉', 'grind': '🧊'}.get(env['environment'], '📊')
+            teams_str = ' vs '.join(env['teams'])
+            print(f"  {emoji} {gk:<12s} {teams_str:<12s} proj={env['total_proj']:.0f} FP  env={env['environment']}")
+    
+    # Stack recommendations
+    stacks = dynamics['stack_targets']
+    if stacks:
+        print(f"\n  Stack Targets (correlation × environment):")
+        sorted_stacks = sorted(stacks.items(), key=lambda x: x[1]['stack_score'], reverse=True)
+        for team, s in sorted_stacks[:6]:
+            bar = '█' * int(s['stack_score'] * 12)
+            print(f"    {team:<4s} corr={s['correlation']:+.3f} env={s['environment']:<9s} score={s['stack_score']:.3f} {bar}")
+    
+    # Garbage time warnings
+    traps = [(name, d) for name, d in dynamics['garbage_trap_details'].items() 
+             if name in set(str(n) for n in df["Name"])]
+    if traps:
+        print(f"\n  🚨 Garbage Time Traps on this slate:")
+        for name, d in sorted(traps, key=lambda x: x[1]['blowout_avg_fp'], reverse=True):
+            print(f"    {name:<22s} {d['blowout_avg_fp']:.1f} avg FP in {d['blowout_games']} blowout wins (inflated)")
+    
+    # Team correlation spread
+    if dynamics['team_correlations']:
+        slate_teams = set(str(t) for t in df["Team"])
+        corrs = {t: c for t, c in dynamics['team_correlations'].items() if t in slate_teams}
+        if corrs:
+            best_t = max(corrs.items(), key=lambda x: x[1])
+            worst_t = min(corrs.items(), key=lambda x: x[1])
+            print(f"\n  Correlation range: {best_t[0]} ({best_t[1]:+.3f}) → {worst_t[0]} ({worst_t[1]:+.3f})")
+    
+    return df, dynamics
+
+
 def nearest_psd_correlation(corr: np.ndarray) -> np.ndarray:
     sym = (corr + corr.T) / 2.0
     eigvals, eigvecs = np.linalg.eigh(sym)
@@ -582,16 +818,44 @@ def nearest_psd_correlation(corr: np.ndarray) -> np.ndarray:
     return psd
 
 
-def build_correlation_matrix(teams: np.ndarray, games: np.ndarray) -> np.ndarray:
+def build_correlation_matrix(teams: np.ndarray, games: np.ndarray,
+                            team_correlations: Optional[Dict[str, float]] = None) -> np.ndarray:
+    """Build player correlation matrix using real team-specific correlations.
+    
+    Instead of generic +0.20 for all same-team pairs, uses measured
+    #1/#2 scorer correlations per team (e.g. BKN=0.77, DEN=0.30).
+    Opposing team (bring-back) correlation is slightly negative (-0.05)
+    based on backtest analysis showing -0.13 to -0.18 raw correlation.
+    """
     n_players = len(teams)
     corr = np.eye(n_players, dtype=float)
-
-    same_team = teams[:, None] == teams[None, :]
-    same_game = games[:, None] == games[None, :]
-
     off_diag = ~np.eye(n_players, dtype=bool)
-    corr += 0.20 * (same_team & off_diag)
-    corr += 0.10 * (same_game & (~same_team) & off_diag)
+    
+    if team_correlations:
+        # Team-specific same-team correlation
+        for i in range(n_players):
+            for j in range(i + 1, n_players):
+                if teams[i] == teams[j]:
+                    # Use real correlation, scaled for DFS (raw corr is #1/#2,
+                    # we dampen slightly for #1/#3, #1/#4 etc.)
+                    team_corr = team_correlations.get(str(teams[i]), 0.40)
+                    # Scale: raw correlation → DFS correlation
+                    # Raw 0.77 (BKN) → 0.25 DFS, Raw 0.30 (DEN) → 0.10 DFS
+                    dfs_corr = 0.05 + (team_corr * 0.28)
+                    corr[i, j] = dfs_corr
+                    corr[j, i] = dfs_corr
+                elif games[i] == games[j]:
+                    # Opposing team: slightly negative (bring-back penalty)
+                    # Data shows -0.13 to -0.18 raw correlation
+                    corr[i, j] = -0.02
+                    corr[j, i] = -0.02
+    else:
+        # Fallback to generic
+        same_team = teams[:, None] == teams[None, :]
+        same_game = games[:, None] == games[None, :]
+        corr += 0.20 * (same_team & off_diag)
+        corr += 0.10 * (same_game & (~same_team) & off_diag)
+    
     return nearest_psd_correlation(corr)
 
 
@@ -603,7 +867,10 @@ def run_correlated_simulations(
     print("\n=== PHASE 4: Monte Carlo Simulation ===")
     teams = df["Team"].to_numpy(dtype=str)
     games = df["GameKey"].to_numpy(dtype=str)
-    corr = build_correlation_matrix(teams, games)
+    
+    # Use real team correlations if available (stored by Phase 3.5)
+    team_corr_data = getattr(df, '_team_correlations', None)
+    corr = build_correlation_matrix(teams, games, team_corr_data)
     chol = np.linalg.cholesky(corr)
 
     adjusted_projection = np.clip(df["AdjProjected"].to_numpy(dtype=float), 0.1, None)
@@ -1156,6 +1423,9 @@ def main() -> int:
 
     game_env = summarize_game_environment(df)
 
+    # Phase 3.5: Team dynamics — real correlations, game env, garbage traps
+    df, team_dynamics = run_team_dynamics_phase(df, game_env, args.gpp_strength)
+
     outcomes, summary = run_correlated_simulations(df, args.sims, rng)
     df = df.copy()
     df["SimMean"] = summary[0]
@@ -1204,7 +1474,14 @@ def main() -> int:
     df["PACEdge"] = pac_edge
     matched_pac = sum(1 for v in pac_edge if v != 0)
 
-    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge
+    # Garbage time trap penalty: reduce leverage for known garbage time beneficiaries
+    garbage_penalty = np.where(df["GarbageTrap"].to_numpy(), -3.0 * args.gpp_strength, 0.0)
+    
+    # Game environment ceiling adjustment
+    env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
+    
+    df["GarbagePenalty"] = garbage_penalty
+    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge + garbage_penalty + env_adj
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
     print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
@@ -1221,10 +1498,22 @@ def main() -> int:
             print(f"\nPAC Signals:")
             for name, d in pac_signals[:5]:
                 emoji = "🔥" if d['total_bonus'] > 0 else "🧊"
+                trap = " 🚨TRAP" if name in set(str(n) for n in df["Name"][df["GarbageTrap"]]) else ""
                 print(f"  {emoji} {name:<22s} delta={d['pac_delta']:>+5.1f} "
-                      f"fppm={d['fppm']:.2f} bonus={d['total_bonus']:>+5.2f}")
+                      f"fppm={d['fppm']:.2f} bonus={d['total_bonus']:>+5.2f}{trap}")
             if len(pac_signals) > 5:
                 print(f"  ... and {len(pac_signals)-5} more")
+        
+        # Print the full edge stack summary
+        env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
+        garb_pen = df["GarbagePenalty"].to_numpy(dtype=float) if "GarbagePenalty" in df.columns else np.zeros(len(df))
+        print(f"\n📊 EDGE STACK SUMMARY:")
+        print(f"  Layer 1 — Ownership:    {own_leverage.min():>+5.2f} to {own_leverage.max():>+5.2f} FP")
+        print(f"  Layer 2 — PAC Edge:     {pac_edge.min():>+5.2f} to {pac_edge.max():>+5.2f} FP")
+        print(f"  Layer 3 — Environment:  {env_adj.min():>+5.2f} to {env_adj.max():>+5.2f} FP")
+        print(f"  Layer 4 — Garbage Trap: {garb_pen.min():>+5.2f} to {garb_pen.max():>+5.2f} FP")
+        print(f"  Combined max swing:     {(own_leverage+pac_edge+env_adj+garb_pen).min():>+5.2f} to "
+              f"{(own_leverage+pac_edge+env_adj+garb_pen).max():>+5.2f} FP")
 
     print_sim_cards(df)
     leverage_plays, _slate_breakers, _must_haves = print_gpp_sections(df)
