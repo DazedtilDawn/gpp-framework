@@ -464,6 +464,129 @@ def compute_spread_adjustment(salaries: np.ndarray, teams: np.ndarray,
 
 
 
+
+def compute_injury_cascade(
+    names: np.ndarray, teams: np.ndarray,
+    injured_players: Optional[List[str]] = None,
+    gpp_strength: float = 0.3,
+) -> Tuple[np.ndarray, Dict[str, Dict]]:
+    """Look up injury cascade effects for players on this slate.
+    
+    When a star is OUT, their teammates get a FP boost based on
+    historical absence data (404 relationships, 3+ games each).
+    
+    Args:
+        names: player names on slate
+        teams: player teams
+        injured_players: list of known OUT players (from injury news)
+        gpp_strength: scaling factor
+    
+    Returns (bonus_array, cascade_details).
+    """
+    import sqlite3
+    from pathlib import Path
+    
+    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    n = len(names)
+    bonus = np.zeros(n, dtype=float)
+    details = {}
+    
+    if not db_path.exists():
+        return bonus, details
+    
+    try:
+        db = sqlite3.connect(str(db_path))
+        
+        # Check if injury_cascade table exists
+        tables = [r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        if 'injury_cascade' not in tables:
+            db.close()
+            return bonus, details
+        
+        # Auto-detect injured players from slate:
+        # Players listed with status indicating OUT, or
+        # Stars missing from the slate who normally play for teams on slate
+        slate_teams = set(str(t) for t in np.atleast_1d(np.asarray(teams)))
+        slate_names = set(str(n) for n in np.atleast_1d(np.asarray(names)))
+        
+        if injured_players is None:
+            injured_players = []
+        
+        # Also check: stars in cascade table whose team is on slate but they aren't
+        star_rows = db.execute("""
+            SELECT DISTINCT star, team FROM injury_cascade
+            WHERE team IN ({})
+        """.format(','.join(f"'{t}'" for t in slate_teams))).fetchall()
+        
+        auto_detected = []
+        for star, team in star_rows:
+            if star not in slate_names:
+                auto_detected.append(star)
+        
+        all_injured = set(injured_players) | set(auto_detected)
+        
+        if not all_injured:
+            db.close()
+            return bonus, details
+        
+        # Look up cascade effects for each injured player
+        for injured in all_injured:
+            cascade_rows = db.execute("""
+                SELECT teammate, team, boost, avg_with_star, avg_without_star, 
+                       absence_games
+                FROM injury_cascade
+                WHERE star = ? AND absence_games >= 3
+                ORDER BY boost DESC
+            """, (injured,)).fetchall()
+            
+            for teammate, team, boost, avg_with, avg_without, games in cascade_rows:
+                # Find this teammate on the slate
+                names_arr = np.atleast_1d(np.asarray(names))
+                for i in range(n):
+                    if str(names_arr[i]) == teammate:
+                        # Scale boost by confidence (more games = more confidence)
+                        confidence = min(games / 10.0, 1.0)  # caps at 10 games
+                        scaled_boost = boost * confidence * gpp_strength * 0.5
+                        bonus[i] += scaled_boost
+                        
+                        details[teammate] = {
+                            'star_out': injured,
+                            'raw_boost': round(boost, 1),
+                            'confidence': round(confidence, 2),
+                            'applied_boost': round(scaled_boost, 2),
+                            'absence_games': games,
+                            'avg_without': round(avg_without, 1),
+                        }
+        
+        db.close()
+    
+    except Exception as e:
+        print(f"  Injury cascade error: {e}")
+    
+    return bonus, details
+
+
+def compute_slate_size_multiplier(n_players: int) -> float:
+    """Scale GPP strength based on slate size.
+    
+    Small slates (2-3 games) have 3x more contrarian edge than full slates.
+    Ownership concentrates heavily → being different matters MORE.
+    
+    Returns a multiplier for gpp_strength (1.0 = no change).
+    """
+    if n_players < 40:
+        return 2.5    # 2-3 game slate: massive contrarian edge
+    elif n_players < 70:
+        return 1.8    # 4-5 game slate
+    elif n_players < 100:
+        return 1.3    # 6-7 game slate
+    elif n_players < 140:
+        return 1.0    # standard slate
+    else:
+        return 0.9    # huge slate: slightly less contrarian value
+
+
 def compute_team_dynamics(
     names: np.ndarray, teams: np.ndarray, games: np.ndarray,
     salaries: np.ndarray, projections: np.ndarray,
@@ -742,8 +865,16 @@ def summarize_game_environment(df: pd.DataFrame) -> Dict[str, Dict[str, object]]
 
 
 def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: float) -> Tuple[pd.DataFrame, Dict]:
-    """Phase 3.5: Team Dynamics — real correlations, game environment, garbage traps."""
+    """Phase 3.5: Team Dynamics — real correlations, game environment, garbage traps, injury cascade."""
     print("\n=== PHASE 3.5: Team Dynamics ===")
+    
+    # Slate size intelligence
+    n_players = len(df)
+    slate_mult = compute_slate_size_multiplier(n_players)
+    effective_strength = gpp_strength * slate_mult
+    if slate_mult != 1.0:
+        label = {2.5: '2-3 game', 1.8: '4-5 game', 1.3: '6-7 game', 0.9: 'mega'}.get(slate_mult, 'standard')
+        print(f"  📐 Slate size: {n_players} players ({label}) → gpp_strength ×{slate_mult:.1f} = {effective_strength:.2f}")
     
     dynamics = compute_team_dynamics(
         names=df["Name"].to_numpy(),
@@ -751,8 +882,25 @@ def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: floa
         games=df["GameKey"].to_numpy(),
         salaries=df["Salary"].to_numpy(dtype=float),
         projections=df["Projected"].to_numpy(dtype=float),
-        gpp_strength=gpp_strength,
+        gpp_strength=effective_strength,
     )
+    
+    # Injury cascade detection
+    cascade_bonus, cascade_details = compute_injury_cascade(
+        names=df["Name"].to_numpy(),
+        teams=df["Team"].to_numpy(),
+        gpp_strength=effective_strength,
+    )
+    df["CascadeBonus"] = cascade_bonus
+    dynamics['cascade_details'] = cascade_details
+    
+    if cascade_details:
+        print(f"\n  💉 Injury Cascade Effects Detected:")
+        for teammate, d in sorted(cascade_details.items(), key=lambda x: x[1]['applied_boost'], reverse=True):
+            print(f"    {d['star_out']:<20s} OUT → {teammate:<20s} +{d['raw_boost']:.1f} FP "
+                  f"({d['absence_games']}g, conf={d['confidence']:.0%}) → bonus: {d['applied_boost']:+.2f}")
+    else:
+        print(f"\n  💉 No injury cascades detected (all expected stars on slate)")
     
     # Store team correlations on the DataFrame for Phase 4
     df._team_correlations = dynamics['team_correlations']
@@ -1480,8 +1628,11 @@ def main() -> int:
     # Game environment ceiling adjustment
     env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
     
+    # Injury cascade bonus
+    cascade = df["CascadeBonus"].to_numpy(dtype=float) if "CascadeBonus" in df.columns else np.zeros(len(df))
+    
     df["GarbagePenalty"] = garbage_penalty
-    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge + garbage_penalty + env_adj
+    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge + garbage_penalty + env_adj + cascade
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
     print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
@@ -1507,13 +1658,15 @@ def main() -> int:
         # Print the full edge stack summary
         env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
         garb_pen = df["GarbagePenalty"].to_numpy(dtype=float) if "GarbagePenalty" in df.columns else np.zeros(len(df))
+        casc = df["CascadeBonus"].to_numpy(dtype=float) if "CascadeBonus" in df.columns else np.zeros(len(df))
         print(f"\n📊 EDGE STACK SUMMARY:")
         print(f"  Layer 1 — Ownership:    {own_leverage.min():>+5.2f} to {own_leverage.max():>+5.2f} FP")
         print(f"  Layer 2 — PAC Edge:     {pac_edge.min():>+5.2f} to {pac_edge.max():>+5.2f} FP")
         print(f"  Layer 3 — Environment:  {env_adj.min():>+5.2f} to {env_adj.max():>+5.2f} FP")
         print(f"  Layer 4 — Garbage Trap: {garb_pen.min():>+5.2f} to {garb_pen.max():>+5.2f} FP")
-        print(f"  Combined max swing:     {(own_leverage+pac_edge+env_adj+garb_pen).min():>+5.2f} to "
-              f"{(own_leverage+pac_edge+env_adj+garb_pen).max():>+5.2f} FP")
+        print(f"  Layer 5 — Inj Cascade:  {casc.min():>+5.2f} to {casc.max():>+5.2f} FP")
+        total_edge = own_leverage + pac_edge + env_adj + garb_pen + casc
+        print(f"  Combined max swing:     {total_edge.min():>+5.2f} to {total_edge.max():>+5.2f} FP")
 
     print_sim_cards(df)
     leverage_plays, _slate_breakers, _must_haves = print_gpp_sections(df)
