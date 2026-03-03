@@ -1,0 +1,1008 @@
+#!/usr/bin/env python3
+"""NBA DFS GPP simulation engine.
+
+Builds correlated Monte Carlo outcomes from a LineStar-style CSV, computes
+player simulation cards + leverage metrics, and outputs constrained GPP lineups.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+REQUIRED_COLUMNS = [
+    "Name",
+    "Team",
+    "Position",
+    "Salary",
+    "Projected",
+    "Floor",
+    "Ceiling",
+    "ProjOwn",
+    "Game",
+    "PPG",
+    "L10_FPTS",
+    "Season_FPTS",
+    "HotCold_Pct",
+    "HotCold_Flag",
+]
+
+BASE_POSITIONS = {"PG", "SG", "SF", "PF", "C"}
+ROSTER_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
+SLOT_ELIGIBLE = {
+    "PG": {"PG"},
+    "SG": {"SG"},
+    "SF": {"SF"},
+    "PF": {"PF"},
+    "C": {"C"},
+    "G": {"PG", "SG"},
+    "F": {"SF", "PF"},
+    "UTIL": {"PG", "SG", "SF", "PF", "C"},
+}
+
+GAME_RE = re.compile(r"([A-Z]{2,3})@([A-Z]{2,3})")
+SPREAD_RE = re.compile(r"([+-]\d+(?:\.\d+)?)")
+
+
+class PositionAssigner:
+    """Fast lineup slot feasibility + assignment for DK classic roster slots."""
+
+    def __init__(self, slot_masks: np.ndarray):
+        self.slot_masks = slot_masks.astype(np.uint16)
+        self._feasible_cache: Dict[Tuple[int, ...], bool] = {}
+        self._assignment_cache: Dict[Tuple[int, ...], Optional[Dict[int, int]]] = {}
+
+    def can_assign(self, player_indices: Sequence[int]) -> bool:
+        key = tuple(sorted(int(i) for i in player_indices))
+        if key in self._feasible_cache:
+            return self._feasible_cache[key]
+        result = self._search_assignment(key, return_mapping=False) is not None
+        self._feasible_cache[key] = result
+        return result
+
+    def assignment(self, player_indices: Sequence[int]) -> Optional[Dict[int, int]]:
+        key = tuple(sorted(int(i) for i in player_indices))
+        if key in self._assignment_cache:
+            return self._assignment_cache[key]
+        mapping = self._search_assignment(key, return_mapping=True)
+        self._assignment_cache[key] = mapping
+        if mapping is not None:
+            self._feasible_cache[key] = True
+        return mapping
+
+    def _search_assignment(
+        self,
+        key: Tuple[int, ...],
+        return_mapping: bool,
+    ) -> Optional[Dict[int, int]]:
+        if len(key) > len(ROSTER_SLOTS):
+            return None
+
+        ordered_players = sorted(key, key=lambda p: int(self.slot_masks[p]).bit_count())
+
+        # Fail fast on impossible player(s) with no available slots.
+        if any(self.slot_masks[p] == 0 for p in ordered_players):
+            return None
+
+        memo: Dict[Tuple[int, int], bool] = {}
+
+        def dfs(pos: int, used_slots_mask: int, picked: Dict[int, int]) -> Optional[Dict[int, int]]:
+            if pos == len(ordered_players):
+                return picked.copy() if return_mapping else {}
+
+            memo_key = (pos, used_slots_mask)
+            if memo_key in memo and not return_mapping:
+                return None
+
+            player_idx = ordered_players[pos]
+            available = int(self.slot_masks[player_idx]) & (~used_slots_mask)
+            while available:
+                bit = available & -available
+                slot_idx = bit.bit_length() - 1
+                picked[player_idx] = slot_idx
+                result = dfs(pos + 1, used_slots_mask | bit, picked)
+                if result is not None:
+                    return result
+                picked.pop(player_idx, None)
+                available ^= bit
+
+            if not return_mapping:
+                memo[memo_key] = False
+            return None
+
+        return dfs(0, 0, {})
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="NBA GPP simulation engine")
+    parser.add_argument("csv_path", help="LineStar projection CSV path")
+    parser.add_argument("--sims", type=int, default=20000, help="Monte Carlo simulation count")
+    parser.add_argument("--num-lineups", type=int, default=3, help="Number of recommended lineups")
+    parser.add_argument("--salary-cap", type=int, default=50000, help="Salary cap")
+    parser.add_argument("--min-salary", type=int, default=48000, help="Minimum lineup salary")
+    parser.add_argument("--max-team", type=int, default=4, help="Maximum players per team (default: 4)")
+    return parser.parse_args()
+
+
+def parse_base_positions(raw_position: str) -> List[str]:
+    parts = [p.strip().upper() for p in str(raw_position).split("/") if p.strip()]
+    base = [p for p in parts if p in BASE_POSITIONS]
+    if not base:
+        raise ValueError(f"Invalid Position value: {raw_position!r}")
+    return sorted(set(base))
+
+
+def compute_slot_mask(base_positions: Sequence[str]) -> int:
+    base_set = set(base_positions)
+    mask = 0
+    for slot_idx, slot in enumerate(ROSTER_SLOTS):
+        if base_set & SLOT_ELIGIBLE[slot]:
+            mask |= 1 << slot_idx
+    return mask
+
+
+def parse_game_info(game_text: str, team: str) -> Tuple[str, Tuple[str, str], Optional[str], Optional[float], str]:
+    text = str(game_text).upper()
+    match = GAME_RE.search(text)
+    if not match:
+        fallback = team.upper() if team else "UNK"
+        key = f"{fallback}@UNK"
+        return key, (fallback, "UNK"), None, None, str(game_text)
+
+    away, home = match.group(1), match.group(2)
+    game_key = f"{away}@{home}"
+
+    opponent = None
+    team_upper = str(team).upper()
+    if team_upper == away:
+        opponent = home
+    elif team_upper == home:
+        opponent = away
+
+    spread = None
+    spread_match = SPREAD_RE.search(text)
+    if spread_match:
+        try:
+            spread = float(spread_match.group(1))
+        except ValueError:
+            spread = None
+
+    return game_key, (away, home), opponent, spread, str(game_text)
+
+
+def load_and_validate(csv_path: str) -> pd.DataFrame:
+    df = pd.read_csv(csv_path)
+    missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(missing)}")
+
+    numeric_columns = ["Salary", "Projected", "Floor", "Ceiling", "ProjOwn", "HotCold_Pct"]
+    for col in numeric_columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    null_critical = df[["Name", "Team", "Position", "Salary", "Projected", "Floor", "Ceiling", "ProjOwn", "Game"]].isna().any(axis=1)
+    if null_critical.any():
+        bad_count = int(null_critical.sum())
+        raise ValueError(f"Found {bad_count} row(s) with missing critical fields")
+
+    parsed_positions = [parse_base_positions(raw) for raw in df["Position"]]
+    slot_masks = np.array([compute_slot_mask(p) for p in parsed_positions], dtype=np.uint16)
+
+    game_keys: List[str] = []
+    away_teams: List[str] = []
+    home_teams: List[str] = []
+    opponents: List[str] = []
+    spreads: List[Optional[float]] = []
+    for game, team in zip(df["Game"], df["Team"]):
+        game_key, (away, home), opponent, spread, _raw = parse_game_info(game, team)
+        game_keys.append(game_key)
+        away_teams.append(away)
+        home_teams.append(home)
+        opponents.append(opponent if opponent is not None else "UNK")
+        spreads.append(spread)
+
+    df = df.copy()
+    df["Team"] = df["Team"].astype(str).str.upper()
+    df["HotCold_Flag"] = df["HotCold_Flag"].astype(str).str.lower()
+    df["BasePositions"] = parsed_positions
+    df["SlotMask"] = slot_masks
+    df["GameKey"] = game_keys
+    df["AwayTeam"] = away_teams
+    df["HomeTeam"] = home_teams
+    df["Opponent"] = opponents
+    df["Spread"] = spreads
+
+    return df
+
+
+def detect_slate_type(game_count: int) -> str:
+    if game_count == 2:
+        return "small"
+    if game_count in (3, 4):
+        return "medium"
+    if game_count >= 5:
+        return "full"
+    return "mini"
+
+
+def format_salary_k(salary: float) -> str:
+    return f"${salary / 1000:.1f}k"
+
+
+def apply_contextual_chalk_adjustment(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, float]]]:
+    projected = df["Projected"].to_numpy(dtype=float)
+    ceiling = df["Ceiling"].to_numpy(dtype=float)
+    ownership = df["ProjOwn"].to_numpy(dtype=float)
+
+    safe_projected = np.clip(projected, 1e-6, None)
+    ceiling_ratio = ceiling / safe_projected
+    chalk_score = ownership / np.clip(ceiling_ratio, 1e-6, None)
+
+    adjustments = np.zeros(len(df), dtype=float)
+
+    for i in range(len(df)):
+        if ceiling_ratio[i] > 1.4:
+            continue
+        score = chalk_score[i]
+        if score > 70:
+            adjustments[i] = -5.0
+        elif score > 60:
+            adjustments[i] = -4.0
+        elif score > 50:
+            adjustments[i] = -3.0
+        elif score > 40:
+            adjustments[i] = -2.0
+
+    adjusted_projection = np.clip(projected + adjustments, 0.1, None)
+    out = df.copy()
+    out["CeilingToProj"] = ceiling_ratio
+    out["ChalkScore"] = chalk_score
+    out["ChalkAdj"] = adjustments
+    out["AdjProjected"] = adjusted_projection
+
+    chalk_traps: List[Dict[str, float]] = []
+    for i, row in out.iterrows():
+        if row["ChalkAdj"] < 0:
+            chalk_traps.append(
+                {
+                    "name": str(row["Name"]),
+                    "team": str(row["Team"]),
+                    "proj_own": float(row["ProjOwn"]),
+                    "proj": float(row["Projected"]),
+                    "ceiling": float(row["Ceiling"]),
+                    "chalk_score": float(row["ChalkScore"]),
+                    "adj_points": float(row["ChalkAdj"]),
+                    "adj_projected": float(row["AdjProjected"]),
+                }
+            )
+
+    return out, chalk_traps
+
+
+def print_slate_summary(df: pd.DataFrame, slate_type: str) -> None:
+    game_count = int(df["GameKey"].nunique())
+    player_count = int(len(df))
+    salary_min = int(df["Salary"].min())
+    salary_max = int(df["Salary"].max())
+
+    print("\n=== PHASE 1: Load & Validate ===")
+    print(f"Slate games: {game_count} ({slate_type})")
+    print(f"Players: {player_count}")
+    print(f"Salary range: ${salary_min:,} - ${salary_max:,}")
+
+
+def print_chalk_adjustments(chalk_traps: Sequence[Dict[str, float]], total_players: int) -> None:
+    print("\n=== PHASE 2: Contextual Chalk Adjustment ===")
+    if not chalk_traps:
+        print("No high-chalk penalties applied.")
+        return
+
+    print(f"Adjusted {len(chalk_traps)}/{total_players} players:")
+    for trap in sorted(chalk_traps, key=lambda x: x["chalk_score"], reverse=True):
+        print(
+            f"  {trap['name']:<22} own={trap['proj_own']:>5.1f}% "
+            f"score={trap['chalk_score']:>5.1f} adj={trap['adj_points']:>4.1f} "
+            f"new_proj={trap['adj_projected']:>5.2f}"
+        )
+
+
+def summarize_game_environment(df: pd.DataFrame) -> Dict[str, Dict[str, object]]:
+    print("\n=== PHASE 3: Game Environment ===")
+    out: Dict[str, Dict[str, object]] = {}
+
+    for game_key, game_df in df.groupby("GameKey"):
+        parsed_teams = set(game_key.split("@")) if "@" in game_key else set()
+        teams = sorted(parsed_teams | {str(t) for t in game_df["Team"]})
+        player_count = int(len(game_df))
+        spreads = [s for s in game_df["Spread"].tolist() if s is not None]
+
+        blowout_flag = "unknown"
+        if spreads:
+            max_abs = max(abs(float(s)) for s in spreads)
+            if max_abs >= 10:
+                blowout_flag = "high"
+            elif max_abs >= 7:
+                blowout_flag = "moderate"
+            else:
+                blowout_flag = "low"
+
+        out[game_key] = {
+            "teams": teams,
+            "players": player_count,
+            "blowout_risk": blowout_flag,
+        }
+        teams_str = " vs ".join(teams) if teams else "UNK"
+        print(f"  {game_key:<12} teams={teams_str:<12} players={player_count:<2d} blowout={blowout_flag}")
+
+    return out
+
+
+def nearest_psd_correlation(corr: np.ndarray) -> np.ndarray:
+    sym = (corr + corr.T) / 2.0
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    eigvals_clipped = np.clip(eigvals, 1e-8, None)
+    psd = (eigvecs * eigvals_clipped) @ eigvecs.T
+    diag = np.sqrt(np.clip(np.diag(psd), 1e-12, None))
+    psd = psd / np.outer(diag, diag)
+    np.fill_diagonal(psd, 1.0)
+    return psd
+
+
+def build_correlation_matrix(teams: np.ndarray, games: np.ndarray) -> np.ndarray:
+    n_players = len(teams)
+    corr = np.eye(n_players, dtype=float)
+
+    same_team = teams[:, None] == teams[None, :]
+    same_game = games[:, None] == games[None, :]
+
+    off_diag = ~np.eye(n_players, dtype=bool)
+    corr += 0.20 * (same_team & off_diag)
+    corr += 0.10 * (same_game & (~same_team) & off_diag)
+    return nearest_psd_correlation(corr)
+
+
+def run_correlated_simulations(
+    df: pd.DataFrame,
+    sims: int,
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, np.ndarray]:
+    print("\n=== PHASE 4: Monte Carlo Simulation ===")
+    teams = df["Team"].to_numpy(dtype=str)
+    games = df["GameKey"].to_numpy(dtype=str)
+    corr = build_correlation_matrix(teams, games)
+    chol = np.linalg.cholesky(corr)
+
+    adjusted_projection = np.clip(df["AdjProjected"].to_numpy(dtype=float), 0.1, None)
+    floor = df["Floor"].to_numpy(dtype=float)
+    ceiling = df["Ceiling"].to_numpy(dtype=float)
+
+    sigma_fp = np.clip((ceiling - floor) / 2.56, 0.5, None)
+
+    shape = np.sqrt(np.log1p((sigma_fp / adjusted_projection) ** 2))
+    loc = np.log(adjusted_projection) - 0.5 * (shape**2)
+
+    z = rng.standard_normal(size=(sims, len(df)))
+    correlated_normals = z @ chol.T
+    outcomes = np.exp(loc + shape * correlated_normals)
+
+    projected = np.clip(df["Projected"].to_numpy(dtype=float), 0.1, None)
+    mean_sim = outcomes.mean(axis=0)
+    std_sim = outcomes.std(axis=0)
+    p10, p50, p90, p99 = np.percentile(outcomes, [10, 50, 90, 99], axis=0)
+    ceil_rate = (outcomes > (1.3 * projected)).mean(axis=0) * 100.0
+    bust_rate = (outcomes < floor).mean(axis=0) * 100.0
+    boom_rate = (outcomes > ceiling).mean(axis=0) * 100.0
+
+    summary = np.vstack([mean_sim, std_sim, p10, p50, p90, p99, ceil_rate, bust_rate, boom_rate])
+    print(f"Simulated {sims:,} correlated outcomes across {len(df)} players.")
+
+    return outcomes, summary
+
+
+def _lineup_salary_bounds_possible(
+    current_salary: float,
+    lineup_size_after_pick: int,
+    salary_cap: int,
+    min_salary: int,
+    global_min_salary: float,
+    global_max_salary: float,
+) -> bool:
+    remaining = 8 - lineup_size_after_pick
+    min_possible = current_salary + (remaining * global_min_salary)
+    max_possible = current_salary + (remaining * global_max_salary)
+    if min_possible > salary_cap:
+        return False
+    if max_possible < min_salary:
+        return False
+    return True
+
+
+def is_valid_dk_lineup(
+    lineup: Sequence[int],
+    assigner: PositionAssigner,
+    salaries: np.ndarray,
+    team_values: np.ndarray,
+    game_keys: np.ndarray,
+    salary_cap: int,
+    min_salary: int,
+    max_team: int,
+) -> bool:
+    if len(set(lineup)) != 8:
+        return False
+
+    salary_total = float(salaries[list(lineup)].sum())
+    if salary_total < min_salary or salary_total > salary_cap:
+        return False
+
+    if len(set(game_keys[list(lineup)])) < 2:
+        return False
+
+    if max_team > 0:
+        team_counts = Counter(str(v) for v in team_values[list(lineup)])
+        if team_counts and max(team_counts.values()) > max_team:
+            return False
+
+    return assigner.can_assign(lineup)
+
+
+def build_greedy_optimal_lineup(
+    sim_scores: np.ndarray,
+    assigner: PositionAssigner,
+    salaries: np.ndarray,
+    team_values: np.ndarray,
+    game_keys: np.ndarray,
+    salary_cap: int,
+    min_salary: int,
+    max_team: int,
+    rng: np.random.Generator,
+) -> Optional[Tuple[int, ...]]:
+    n_players = len(sim_scores)
+    global_min_salary = float(salaries.min())
+    global_max_salary = float(salaries.max())
+
+    orders = [
+        np.argsort(sim_scores)[::-1],
+        np.argsort(sim_scores / np.clip(salaries, 1.0, None))[::-1],
+        np.argsort(sim_scores + rng.normal(0.0, 0.35, size=n_players))[::-1],
+    ]
+
+    best_lineup: Optional[Tuple[int, ...]] = None
+    best_score = -np.inf
+
+    for order in orders:
+        selected: List[int] = []
+        used: set[int] = set()
+        salary_total = 0.0
+        team_counter: Dict[str, int] = {}
+
+        for raw_idx in order:
+            idx = int(raw_idx)
+            if idx in used:
+                continue
+            if len(selected) >= 8:
+                break
+
+            team = str(team_values[idx])
+            if max_team > 0 and team_counter.get(team, 0) >= max_team:
+                continue
+
+            candidate_salary = salary_total + float(salaries[idx])
+            if candidate_salary > salary_cap:
+                continue
+
+            if not _lineup_salary_bounds_possible(
+                candidate_salary,
+                len(selected) + 1,
+                salary_cap,
+                min_salary,
+                global_min_salary,
+                global_max_salary,
+            ):
+                continue
+
+            tentative = selected + [idx]
+            if not assigner.can_assign(tentative):
+                continue
+
+            selected.append(idx)
+            used.add(idx)
+            team_counter[team] = team_counter.get(team, 0) + 1
+            salary_total = candidate_salary
+
+        if len(selected) != 8:
+            continue
+
+        lineup = tuple(sorted(selected))
+        if not is_valid_dk_lineup(lineup, assigner, salaries, team_values, game_keys, salary_cap, min_salary, max_team):
+            continue
+
+        lineup_score = float(sim_scores[list(lineup)].sum())
+        if lineup_score > best_score:
+            best_score = lineup_score
+            best_lineup = lineup
+
+    return best_lineup
+
+
+def calculate_optimal_rates(
+    outcomes: np.ndarray,
+    assigner: PositionAssigner,
+    salaries: np.ndarray,
+    team_values: np.ndarray,
+    game_keys: np.ndarray,
+    salary_cap: int,
+    min_salary: int,
+    max_team: int,
+    rng: np.random.Generator,
+    sim_subset: int = 5000,
+) -> Tuple[np.ndarray, int]:
+    print("\n=== PHASE 5: Optimal% Calculation ===")
+    subset = int(min(sim_subset, outcomes.shape[0]))
+    counts = np.zeros(outcomes.shape[1], dtype=int)
+
+    valid_sim_lineups = 0
+    for sim_idx in range(subset):
+        lineup = build_greedy_optimal_lineup(
+            sim_scores=outcomes[sim_idx],
+            assigner=assigner,
+            salaries=salaries,
+            team_values=team_values,
+            game_keys=game_keys,
+            salary_cap=salary_cap,
+            min_salary=min_salary,
+            max_team=max_team,
+            rng=rng,
+        )
+        if lineup is None:
+            continue
+        valid_sim_lineups += 1
+        counts[list(lineup)] += 1
+
+    if valid_sim_lineups == 0:
+        print("No valid optimal lineups found in subset; Optimal% set to 0.")
+        return np.zeros(outcomes.shape[1], dtype=float), 0
+
+    optimal_pct = (counts / valid_sim_lineups) * 100.0
+    print(f"Optimal-lineup subset sims: {subset:,} | valid={valid_sim_lineups:,}")
+    return optimal_pct, valid_sim_lineups
+
+
+def print_sim_cards(df: pd.DataFrame) -> None:
+    print("\n=== PHASE 7: Sim Cards ===")
+    header = (
+        f"{'Name':<27} {'Tm':<4} {'$Sal':>7} {'Proj':>6} {'Mean':>6} {'Std':>6} "
+        f"{'P10':>6} {'P50':>6} {'P90':>6} {'Ceil%':>7} {'Bust%':>7} "
+        f"{'Opt%':>6} {'Lev':>7} {'OwnEV':>7}"
+    )
+    print(header)
+    print("-" * len(header))
+
+    rows = df.sort_values(["OwnEV", "OptimalPct"], ascending=[False, False])
+    for _, r in rows.iterrows():
+        name = str(r["Name"])
+        if len(name) > 27:
+            name = name[:24] + "..."
+        print(
+            f"{name:<27} {str(r['Team']):<4} {format_salary_k(r['Salary']):>7} "
+            f"{r['Projected']:>6.1f} {r['SimMean']:>6.1f} {r['SimStd']:>6.1f} "
+            f"{r['P10']:>6.1f} {r['P50']:>6.1f} {r['P90']:>6.1f} "
+            f"{r['CeilingPct']:>6.1f}% {r['BustPct']:>6.1f}% "
+            f"{r['OptimalPct']:>5.1f}% {r['Leverage']:>+6.1f}% {r['OwnEV']:>7.1f}"
+        )
+
+
+def print_gpp_sections(df: pd.DataFrame) -> Tuple[List[Dict[str, float]], List[str], List[str]]:
+    leverage_top = df.sort_values("Leverage", ascending=False).head(5)
+    slate_breakers_df = df[(df["ProjOwn"] < 10.0) & (df["Ceiling"] > (1.2 * df["Projected"]))]
+    must_haves_df = df[df["OptimalPct"] > 70.0].sort_values("OptimalPct", ascending=False)
+
+    print("\nTop 5 GPP Leverage Plays:")
+    leverage_plays: List[Dict[str, float]] = []
+    for _, r in leverage_top.iterrows():
+        print(
+            f"  {r['Name']:<22} own={r['ProjOwn']:>5.1f}% opt={r['OptimalPct']:>5.1f}% "
+            f"lev={r['Leverage']:>+6.1f}% ownEV={r['OwnEV']:>7.1f}"
+        )
+        leverage_plays.append(
+            {
+                "name": str(r["Name"]),
+                "team": str(r["Team"]),
+                "proj_own": float(r["ProjOwn"]),
+                "optimal_pct": float(r["OptimalPct"]),
+                "leverage": float(r["Leverage"]),
+                "own_ev": float(r["OwnEV"]),
+            }
+        )
+
+    print("\nSlate-breakers (<10% own, ceiling > 1.2x proj):")
+    slate_breakers = []
+    if slate_breakers_df.empty:
+        print("  None")
+    else:
+        for _, r in slate_breakers_df.sort_values("CeilingToProj", ascending=False).iterrows():
+            print(f"  {r['Name']:<22} own={r['ProjOwn']:>5.1f}% ratio={r['CeilingToProj']:.2f}x")
+            slate_breakers.append(str(r["Name"]))
+
+    print("\nMust-haves (>70% optimal rate):")
+    must_haves = []
+    if must_haves_df.empty:
+        print("  None")
+    else:
+        for _, r in must_haves_df.iterrows():
+            print(f"  {r['Name']:<22} opt={r['OptimalPct']:>5.1f}%")
+            must_haves.append(str(r["Name"]))
+
+    return leverage_plays, slate_breakers, must_haves
+
+
+def teammate_pairs_count(team_values: Sequence[str]) -> int:
+    counts: Dict[str, int] = {}
+    for t in team_values:
+        counts[t] = counts.get(t, 0) + 1
+    pairs = 0
+    for c in counts.values():
+        if c >= 2:
+            pairs += c * (c - 1) // 2
+    return pairs
+
+
+def stack_summary(team_values: Sequence[str]) -> str:
+    counts: Dict[str, int] = {}
+    for team in team_values:
+        counts[team] = counts.get(team, 0) + 1
+    parts = [f"{count} {team}" for team, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return " + ".join(parts)
+
+
+def lineup_to_slot_assignment(
+    lineup: Sequence[int],
+    mapping: Dict[int, int],
+    names: np.ndarray,
+) -> Dict[str, str]:
+    slot_to_name: Dict[str, str] = {}
+    for player_idx in lineup:
+        slot_idx = mapping[int(player_idx)]
+        slot_to_name[ROSTER_SLOTS[slot_idx]] = str(names[int(player_idx)])
+    return {slot: slot_to_name.get(slot, "") for slot in ROSTER_SLOTS}
+
+
+def build_gpp_lineups(
+    df: pd.DataFrame,
+    outcomes: np.ndarray,
+    assigner: PositionAssigner,
+    num_lineups: int,
+    salary_cap: int,
+    min_salary: int,
+    max_team: int,
+    rng: np.random.Generator,
+    candidate_count: int = 15000,
+) -> List[Dict[str, object]]:
+    print("\n=== PHASE 8: Lineup Builder ===")
+    n_players = len(df)
+    if n_players < 8:
+        raise ValueError("Need at least 8 players to build lineups")
+
+    names = df["Name"].to_numpy(dtype=str)
+    teams = df["Team"].to_numpy(dtype=str)
+    game_keys = df["GameKey"].to_numpy(dtype=str)
+    salaries = df["Salary"].to_numpy(dtype=float)
+    projected = df["Projected"].to_numpy(dtype=float)
+    leverage = df["Leverage"].to_numpy(dtype=float)
+    optimal_pct = np.clip(df["OptimalPct"].to_numpy(dtype=float), 0.0, None)
+    proj_own = df["ProjOwn"].to_numpy(dtype=float)
+    ceiling = df["Ceiling"].to_numpy(dtype=float)
+    hotcold_flag = df["HotCold_Flag"].to_numpy(dtype=str)
+    floor_ratio = np.clip(df["Floor"].to_numpy(dtype=float) / np.clip(projected, 1e-6, None), 0.0, None)
+    floor_reliability = np.clip((floor_ratio - 0.45) / 0.45, 0.0, 1.0)
+
+    ceiling_ratio = ceiling / np.clip(projected, 1e-6, None)
+    slate_breaker_mask = (proj_own < 10.0) & (ceiling_ratio > 1.2)
+
+    hot_boost = np.ones(n_players, dtype=float)
+    hot_boost[hotcold_flag == "hot"] = 1.15
+    cold_bounce = (hotcold_flag == "cold") & (ceiling_ratio > 1.25)
+    hot_boost[cold_bounce] = 1.05
+
+    leverage_component = np.clip(1.0 + (leverage / 100.0), 0.05, None)
+    optimal_component = np.clip(optimal_pct / 100.0, 0.0, None)
+    floor_mult = np.clip(1.0 + (0.35 * floor_reliability), 0.75, 1.35)
+
+    weights = optimal_component * leverage_component * hot_boost * floor_mult
+    if float(weights.sum()) <= 0:
+        weights = np.clip(projected, 0.1, None)
+    weights = weights / weights.sum()
+
+    valid_candidates: Dict[Tuple[int, ...], Dict[str, object]] = {}
+
+    for _ in range(candidate_count):
+        lineup = tuple(sorted(int(i) for i in rng.choice(n_players, size=8, replace=False, p=weights)))
+        if lineup in valid_candidates:
+            continue
+
+        lineup_arr = np.array(lineup, dtype=int)
+
+        salary_total = float(salaries[lineup_arr].sum())
+        if salary_total < min_salary or salary_total > salary_cap:
+            continue
+
+        if len(set(game_keys[lineup_arr])) < 2:
+            continue
+
+        lineup_teams = teams[lineup_arr]
+        if max_team > 0:
+            lineup_team_counts = Counter(str(v) for v in lineup_teams)
+            if lineup_team_counts and max(lineup_team_counts.values()) > max_team:
+                continue
+        pair_count = teammate_pairs_count(lineup_teams)
+        if pair_count < 1:
+            continue
+
+        if not np.any(slate_breaker_mask[lineup_arr]):
+            continue
+
+        assignment = assigner.assignment(lineup)
+        if assignment is None:
+            continue
+
+        base_projection = float(projected[lineup_arr].sum())
+        correlation_bonus = 1.0 + (0.03 * pair_count)
+        leverage_bonus = 1.0 + (float(np.maximum(leverage[lineup_arr], 0.0).sum()) / 500.0)
+        floor_bonus = 1.0 + (0.25 * float(np.clip(floor_reliability[lineup_arr], 0.0, 1.0).mean()))
+        gpp_score = base_projection * correlation_bonus * leverage_bonus * floor_bonus
+
+        valid_candidates[lineup] = {
+            "lineup": lineup,
+            "salary": int(round(salary_total)),
+            "projected": base_projection,
+            "pair_count": int(pair_count),
+            "gpp_score": float(gpp_score),
+            "assignment": assignment,
+        }
+
+    print(f"Generated {candidate_count:,} candidates | valid unique={len(valid_candidates):,}")
+
+    sorted_candidates = sorted(valid_candidates.values(), key=lambda x: float(x["gpp_score"]), reverse=True)
+
+    selected: List[Dict[str, object]] = []
+    for cand in sorted_candidates:
+        lineup_set = set(cand["lineup"])
+        diverse = True
+        for chosen in selected:
+            overlap = len(lineup_set & set(chosen["lineup"]))
+            if overlap > 5:  # differ by at least 3 players.
+                diverse = False
+                break
+        if not diverse:
+            continue
+
+        lineup_arr = np.array(cand["lineup"], dtype=int)
+        totals = outcomes[:, lineup_arr].sum(axis=1)
+        p300 = float((totals > 300).mean() * 100.0)
+        p350 = float((totals > 350).mean() * 100.0)
+        lineup_names = [str(names[i]) for i in lineup_arr]
+        lineup_teams = [str(teams[i]) for i in lineup_arr]
+
+        entry = {
+            "lineup": cand["lineup"],
+            "players": lineup_names,
+            "salary": int(cand["salary"]),
+            "projected": float(cand["projected"]),
+            "gpp_score": float(cand["gpp_score"]),
+            "p_gt_300": p300,
+            "p_gt_350": p350,
+            "stack": stack_summary(lineup_teams),
+            "slot_assignment": lineup_to_slot_assignment(cand["lineup"], cand["assignment"], names),
+        }
+        selected.append(entry)
+        if len(selected) >= num_lineups:
+            break
+
+    print(f"Selected lineups after diversity filter: {len(selected)}")
+    return selected
+
+
+def print_lineups(lineups: Sequence[Dict[str, object]]) -> None:
+    print("\n=== PHASE 9: Recommended Lineups ===")
+    if not lineups:
+        print("No lineups met all constraints.")
+        return
+
+    for idx, lineup in enumerate(lineups, start=1):
+        players = ", ".join(lineup["players"])  # type: ignore[index]
+        print(f"\nLINEUP #{idx} - GPP Score: {lineup['gpp_score']:.2f}")
+        print(f"  {players}")
+        print(f"\n  Salary: ${lineup['salary']:,}")
+        print(f"  Projected: {lineup['projected']:.1f} pts")
+        print(f"  P(>300): {lineup['p_gt_300']:.2f}%")
+        print(f"  P(>350): {lineup['p_gt_350']:.2f}%")
+        print(f"  Stack: {lineup['stack']}")
+
+
+def save_artifacts(
+    df: pd.DataFrame,
+    lineups: Sequence[Dict[str, object]],
+    leverage_plays: Sequence[Dict[str, float]],
+    chalk_traps: Sequence[Dict[str, float]],
+    slate_type: str,
+    game_env: Dict[str, Dict[str, object]],
+    sim_count: int,
+) -> Tuple[Path, Path]:
+    print("\n=== PHASE 10: Save Artifacts ===")
+    artifact_dir = Path("data/artifacts")
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    dated_path = artifact_dir / f"sim_cards_{timestamp}.json"
+    latest_path = artifact_dir / "latest_research.json"
+
+    player_cards = []
+    for _, r in df.iterrows():
+        player_cards.append(
+            {
+                "name": str(r["Name"]),
+                "team": str(r["Team"]),
+                "position": str(r["Position"]),
+                "base_positions": list(r["BasePositions"]),
+                "salary": int(r["Salary"]),
+                "projected": float(r["Projected"]),
+                "adjusted_projection": float(r["AdjProjected"]),
+                "floor": float(r["Floor"]),
+                "ceiling": float(r["Ceiling"]),
+                "proj_own": float(r["ProjOwn"]),
+                "chalk_score": float(r["ChalkScore"]),
+                "chalk_adj": float(r["ChalkAdj"]),
+                "sim_mean": float(r["SimMean"]),
+                "sim_std": float(r["SimStd"]),
+                "p10": float(r["P10"]),
+                "p50": float(r["P50"]),
+                "p90": float(r["P90"]),
+                "p99": float(r["P99"]),
+                "ceiling_pct": float(r["CeilingPct"]),
+                "bust_pct": float(r["BustPct"]),
+                "boom_pct": float(r["BoomPct"]),
+                "optimal_pct": float(r["OptimalPct"]),
+                "leverage": float(r["Leverage"]),
+                "own_ev": float(r["OwnEV"]),
+            }
+        )
+
+    payload = {
+        "date": datetime.now().isoformat(timespec="seconds"),
+        "slate_type": slate_type,
+        "games": {
+            "count": int(df["GameKey"].nunique()),
+            "keys": sorted(df["GameKey"].unique().tolist()),
+            "environment": game_env,
+        },
+        "player_count": int(len(df)),
+        "sim_count": int(sim_count),
+        "player_cards": player_cards,
+        "lineups": list(lineups),
+        "leverage_plays": list(leverage_plays),
+        "chalk_traps": list(chalk_traps),
+    }
+
+    with dated_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+    with latest_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
+    print(f"Saved: {dated_path}")
+    print(f"Saved: {latest_path}")
+    return dated_path, latest_path
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.sims <= 0:
+        raise ValueError("--sims must be > 0")
+    if args.num_lineups <= 0:
+        raise ValueError("--num-lineups must be > 0")
+    if args.min_salary > args.salary_cap:
+        raise ValueError("--min-salary cannot exceed --salary-cap")
+
+    start = time.perf_counter()
+    rng = np.random.default_rng(42)
+
+    df = load_and_validate(args.csv_path)
+    slate_type = detect_slate_type(int(df["GameKey"].nunique()))
+    game_count = int(df["GameKey"].nunique())
+    max_team = int(args.max_team)
+    if max_team <= 0:
+        raise ValueError("--max-team must be > 0")
+    if game_count >= 4 and max_team > 4:
+        print("Slate is 4+ games; capping max-team concentration to 4.")
+        max_team = 4
+
+    print_slate_summary(df, slate_type)
+
+    df, chalk_traps = apply_contextual_chalk_adjustment(df)
+    print_chalk_adjustments(chalk_traps, len(df))
+
+    game_env = summarize_game_environment(df)
+
+    outcomes, summary = run_correlated_simulations(df, args.sims, rng)
+    df = df.copy()
+    df["SimMean"] = summary[0]
+    df["SimStd"] = summary[1]
+    df["P10"] = summary[2]
+    df["P50"] = summary[3]
+    df["P90"] = summary[4]
+    df["P99"] = summary[5]
+    df["CeilingPct"] = summary[6]
+    df["BustPct"] = summary[7]
+    df["BoomPct"] = summary[8]
+
+    assigner = PositionAssigner(df["SlotMask"].to_numpy(dtype=np.uint16))
+
+    optimal_pct, valid_optimal_sims = calculate_optimal_rates(
+        outcomes=outcomes,
+        assigner=assigner,
+        salaries=df["Salary"].to_numpy(dtype=float),
+        team_values=df["Team"].to_numpy(dtype=str),
+        game_keys=df["GameKey"].to_numpy(dtype=str),
+        salary_cap=args.salary_cap,
+        min_salary=args.min_salary,
+        max_team=max_team,
+        rng=rng,
+        sim_subset=min(5000, args.sims),
+    )
+
+    print("\n=== PHASE 6: Leverage ===")
+    df["OptimalPct"] = optimal_pct
+    floor_ratio = df["Floor"].to_numpy(dtype=float) / np.clip(df["Projected"].to_numpy(dtype=float), 1.0, None)
+    floor_reliability = np.clip((floor_ratio - 0.45) / 0.45, 0.0, 1.0)
+    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability)
+    df["FloorReliability"] = floor_reliability
+    df["OwnEV"] = df["Leverage"] * df["Projected"]
+    print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
+
+    print_sim_cards(df)
+    leverage_plays, _slate_breakers, _must_haves = print_gpp_sections(df)
+
+    lineups = build_gpp_lineups(
+        df=df,
+        outcomes=outcomes,
+        assigner=assigner,
+        num_lineups=args.num_lineups,
+        salary_cap=args.salary_cap,
+        min_salary=args.min_salary,
+        max_team=max_team,
+        rng=rng,
+        candidate_count=15000,
+    )
+    print_lineups(lineups)
+
+    save_artifacts(
+        df=df,
+        lineups=lineups,
+        leverage_plays=leverage_plays,
+        chalk_traps=chalk_traps,
+        slate_type=slate_type,
+        game_env=game_env,
+        sim_count=args.sims,
+    )
+
+    elapsed = time.perf_counter() - start
+    print(f"\nRuntime: {elapsed:.2f}s")
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # pragma: no cover
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise
