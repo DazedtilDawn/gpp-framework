@@ -131,6 +131,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--salary-cap", type=int, default=50000, help="Salary cap")
     parser.add_argument("--min-salary", type=int, default=48000, help="Minimum lineup salary")
     parser.add_argument("--max-team", type=int, default=4, help="Maximum players per team (default: 4)")
+    parser.add_argument("--gpp-strength", type=float, default=0.3,
+                        help="Ownership leverage strength 0.0-1.0 (0=off, 0.3=default, 1.0=max)")
     return parser.parse_args()
 
 
@@ -237,6 +239,228 @@ def detect_slate_type(game_count: int) -> str:
 
 def format_salary_k(salary: float) -> str:
     return f"${salary / 1000:.1f}k"
+
+
+
+def compute_ownership_leverage(salaries: np.ndarray, ownership: np.ndarray,
+                                gpp_strength: float = 0.3) -> np.ndarray:
+    """Compute data-driven GPP leverage bonus per player.
+
+    Based on backtest analysis of 34,138 player-games:
+    - $4K-$5K players smash at 13.4% vs 4.5% for $8K-$10K
+    - <5% owned players smash at 2.3x the rate of chalk
+    - Centers at low salary have highest leverage
+
+    Returns a leverage bonus array (additive, in FP-equivalent units).
+    Capped so it nudges lineup selection without overpowering projections.
+    """
+    n = len(salaries)
+    bonus = np.zeros(n, dtype=float)
+
+    for i in range(n):
+        sal = salaries[i]
+        own = ownership[i]
+
+        # --- Salary-tier smash signal ---
+        # Empirical smash rates: $4-5K = 13.4%, $5-6K = 11.1%, $6-7K = 8.6%,
+        # $7-8K = 6.5%, $8-10K = 4.5%, $10K+ = 3.4%
+        # Normalize relative to average (~8%) so bonus is centered near zero
+        if sal < 4000:
+            sal_bonus = 0.5   # $3-4K: 9.9% smash, slight positive
+        elif sal < 5000:
+            sal_bonus = 1.5   # $4-5K: 13.4% smash, strong positive
+        elif sal < 6000:
+            sal_bonus = 0.8   # $5-6K: 11.1%
+        elif sal < 7000:
+            sal_bonus = 0.0   # $6-7K: baseline
+        elif sal < 8000:
+            sal_bonus = -0.3  # $7-8K: below average
+        elif sal < 10000:
+            sal_bonus = -0.8  # $8-10K: poor smash rate
+        else:
+            sal_bonus = -1.0  # $10K+: worst smash rate
+
+        # --- Contrarian ownership signal ---
+        # <3% own: smash at 23.4% (massive edge)
+        # 3-8%: 12.1%, 8-15%: 10.1%, 15-25%: 11.1%, >25%: 10.2%
+        if own < 3:
+            own_bonus = 2.0
+        elif own < 5:
+            own_bonus = 1.0
+        elif own < 8:
+            own_bonus = 0.3
+        elif own < 15:
+            own_bonus = 0.0
+        elif own < 25:
+            own_bonus = -0.5
+        else:
+            own_bonus = -1.5
+
+        # Combined: weighted sum, scaled by gpp_strength
+        # At gpp_strength=0.3, max total bonus is about ±1.5 FP
+        # At gpp_strength=1.0, max is about ±5 FP
+        bonus[i] = gpp_strength * (sal_bonus + own_bonus)
+
+    return bonus
+
+
+
+def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
+                     gpp_strength: float = 0.3) -> Tuple[np.ndarray, Dict[str, Dict]]:
+    """Compute PAC (Pace-Adjusted Ceiling) edge per player.
+    
+    Based on rolling 5-game PAC delta from pac_data table.
+    Players with suppressed ceilings (high PAC delta) get a boost.
+    Garbage time beneficiaries (negative PAC delta) get penalized.
+    
+    Returns (bonus_array, pac_details_dict).
+    """
+    import sqlite3
+    from pathlib import Path
+    
+    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    n = len(names)
+    bonus = np.zeros(n, dtype=float)
+    details = {}
+    
+    if not db_path.exists():
+        return bonus, details
+    
+    try:
+        db = sqlite3.connect(str(db_path))
+        
+        # Get rolling 5-game PAC stats per player (most recent data)
+        pac_rows = db.execute("""
+            WITH ranked AS (
+                SELECT player_name, game_date, pac_delta, fp_per_min, minutes,
+                       season_avg_min, quality_flag, game_margin,
+                       ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY game_date DESC) as rn
+                FROM pac_data
+                WHERE fp_per_min > 0 AND minutes > 0
+            )
+            SELECT player_name,
+                   AVG(pac_delta) as avg_delta,
+                   AVG(fp_per_min) as avg_fppm,
+                   AVG(minutes) as avg_mins,
+                   AVG(season_avg_min) as avg_season_mins,
+                   SUM(CASE WHEN quality_flag = 'blowout' THEN 1 ELSE 0 END) as blowout_ct,
+                   COUNT(*) as game_ct
+            FROM ranked
+            WHERE rn <= 5
+            GROUP BY player_name
+            HAVING game_ct >= 3
+        """).fetchall()
+        
+        # Build lookup
+        pac_lookup = {}
+        for r in pac_rows:
+            pac_lookup[r[0]] = {
+                'delta': r[1], 'fppm': r[2], 'avg_mins': r[3],
+                'season_mins': r[4], 'blowout_ct': r[5], 'game_ct': r[6]
+            }
+        
+        # Get team blowout rates
+        team_blowout = db.execute("""
+            SELECT team,
+                   AVG(CASE WHEN ABS(game_margin) > 15 THEN 1.0 ELSE 0.0 END) as blowout_rate,
+                   AVG(game_margin) as avg_margin
+            FROM pac_data
+            WHERE season_avg_min >= 25
+            GROUP BY team
+        """).fetchall()
+        
+        team_rates = {r[0]: {'blowout_rate': r[1], 'avg_margin': r[2]} for r in team_blowout}
+        
+        db.close()
+        
+        for i in range(n):
+            name = str(names[i])
+            team = str(teams[i])
+            
+            pac = pac_lookup.get(name)
+            if not pac:
+                continue
+            
+            delta = pac['delta']
+            
+            # --- PAC Explosion Signal ---
+            # High delta = suppressed ceiling, likely to explode in competitive game
+            # Scale: +5 delta → +1.5 FP bonus, -5 delta → -1.0 FP penalty
+            if delta > 5:
+                pac_bonus = 1.5
+            elif delta > 3:
+                pac_bonus = 1.0
+            elif delta > 1.5:
+                pac_bonus = 0.5
+            elif delta > 0:
+                pac_bonus = 0.0
+            elif delta > -1.5:
+                pac_bonus = 0.0
+            elif delta > -3:
+                pac_bonus = -0.3
+            elif delta > -5:
+                pac_bonus = -0.6
+            else:
+                pac_bonus = -1.0  # heavy garbage time beneficiary
+            
+            # --- Team Blowout Risk ---
+            # Stars on high-blowout teams have structural ceiling suppression
+            # BUT this also means they're undervalued by the market
+            team_data = team_rates.get(team, {})
+            blowout_rate = team_data.get('blowout_rate', 0.3)
+            
+            # High blowout rate teams: if avg_margin is positive (they're winning),
+            # their stars get benched → market undervalues → small boost
+            avg_margin = team_data.get('avg_margin', 0)
+            if blowout_rate > 0.35 and avg_margin > 5:
+                team_bonus = 0.3  # Good team, stars getting benched
+            elif blowout_rate > 0.35 and avg_margin < -5:
+                team_bonus = -0.3  # Bad team, opponent benches starters
+            else:
+                team_bonus = 0.0
+            
+            bonus[i] = gpp_strength * (pac_bonus + team_bonus)
+            
+            details[name] = {
+                'pac_delta': round(delta, 1),
+                'fppm': round(pac['fppm'], 2),
+                'blowout_games': pac['blowout_ct'],
+                'pac_bonus': round(pac_bonus, 1),
+                'team_blowout_rate': round(blowout_rate * 100, 1),
+                'total_bonus': round(bonus[i], 2),
+            }
+    
+    except Exception as e:
+        print(f"  PAC edge computation error: {e}")
+    
+    return bonus, details
+
+
+def compute_spread_adjustment(salaries: np.ndarray, teams: np.ndarray,
+                               game_infos: np.ndarray,
+                               gpp_strength: float = 0.3) -> np.ndarray:
+    """Adjust ceiling/floor expectations based on implied game spread.
+    
+    Vegas spread → minutes suppression → ceiling adjustment.
+    Stars on heavy favorites (-12+) have ~5 FP of ceiling at risk.
+    
+    Returns a ceiling adjustment array.
+    """
+    n = len(salaries)
+    adj = np.zeros(n, dtype=float)
+    
+    # Parse implied points from game info to estimate spread
+    # Game info format: "TEAM@TEAM HH:MM PM"
+    # We don't have direct spread, but can use salary as proxy for starter status
+    # Heavy favorites with high-salary starters → ceiling risk
+    # This is a simplified version; full version would take Vegas lines as input
+    
+    # For now, this is a placeholder that flags high-salary players
+    # on teams with historically high blowout rates
+    # The full implementation will use actual Vegas spreads from LineStar
+    
+    return adj
+
 
 
 def apply_contextual_chalk_adjustment(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, float]]]:
@@ -963,10 +1187,44 @@ def main() -> int:
     df["OptimalPct"] = optimal_pct
     floor_ratio = df["Floor"].to_numpy(dtype=float) / np.clip(df["Projected"].to_numpy(dtype=float), 1.0, None)
     floor_reliability = np.clip((floor_ratio - 0.45) / 0.45, 0.0, 1.0)
-    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability)
+    # Data-driven ownership leverage from backtest analysis (34K player-games)
+    own_leverage = compute_ownership_leverage(
+        salaries=df["Salary"].to_numpy(dtype=float),
+        ownership=df["ProjOwn"].to_numpy(dtype=float),
+        gpp_strength=args.gpp_strength,
+    )
+    df["OwnershipLeverage"] = own_leverage
+
+    # PAC (Pace-Adjusted Ceiling) edge from game log analysis (19K player-games)
+    pac_edge, pac_details = compute_pac_edge(
+        names=df["Name"].to_numpy(),
+        teams=df["Team"].to_numpy(),
+        gpp_strength=args.gpp_strength,
+    )
+    df["PACEdge"] = pac_edge
+    matched_pac = sum(1 for v in pac_edge if v != 0)
+
+    df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) + (18.0 * floor_reliability) + own_leverage + pac_edge
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
     print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
+    if args.gpp_strength > 0:
+        print(f"Ownership leverage: gpp_strength={args.gpp_strength:.1f} "
+              f"(range: {own_leverage.min():+.1f} to {own_leverage.max():+.1f} FP)")
+        print(f"PAC edge: {matched_pac} players matched "
+              f"(range: {pac_edge.min():+.1f} to {pac_edge.max():+.1f} FP)")
+        # Print notable PAC signals
+        pac_signals = [(name, d) for name, d in pac_details.items() 
+                       if abs(d['total_bonus']) >= 0.3]
+        if pac_signals:
+            pac_signals.sort(key=lambda x: x[1]['total_bonus'], reverse=True)
+            print(f"\nPAC Signals:")
+            for name, d in pac_signals[:5]:
+                emoji = "🔥" if d['total_bonus'] > 0 else "🧊"
+                print(f"  {emoji} {name:<22s} delta={d['pac_delta']:>+5.1f} "
+                      f"fppm={d['fppm']:.2f} bonus={d['total_bonus']:>+5.2f}")
+            if len(pac_signals) > 5:
+                print(f"  ... and {len(pac_signals)-5} more")
 
     print_sim_cards(df)
     leverage_plays, _slate_breakers, _must_haves = print_gpp_sections(df)

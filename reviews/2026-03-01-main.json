@@ -1,0 +1,658 @@
+{
+  "date": "2026-03-01",
+  "slate": "main",
+  "contest": {
+    "name": "contest-standings-188469801",
+    "entry_fee": 5.0,
+    "field_size": 9803
+  },
+  "our_result": {
+    "entry_name": "Axiom83",
+    "rank": 352,
+    "points": 282.25,
+    "percentile": 3.59,
+    "cashed": true,
+    "match_mode": "exact_entry_name",
+    "matched_entries": 1
+  },
+  "winner": {
+    "entry_name": "docrx89 (14/15)",
+    "points": 329.5,
+    "lineup": [
+      "Neemias Queta",
+      "Jaylen Brown",
+      "Cade Cunningham",
+      "Dominick Barlow",
+      "Jrue Holiday",
+      "Ausar Thompson",
+      "Jevon Carter",
+      "Jeremiah Fears"
+    ]
+  },
+  "cash_line": {
+    "rank": 2434,
+    "points": 254.75
+  },
+  "our_players": [
+    {
+      "name": "Donovan Clingan",
+      "fpts": 42.25,
+      "ownership": 42.59,
+      "top50_count": 15,
+      "verdict": "HIT"
+    },
+    {
+      "name": "Toumani Camara",
+      "fpts": 18.0,
+      "ownership": 12.87,
+      "top50_count": 1,
+      "verdict": "BUST"
+    },
+    {
+      "name": "Marcus Smart",
+      "fpts": 28.25,
+      "ownership": 1.58,
+      "top50_count": 6,
+      "verdict": "OK"
+    },
+    {
+      "name": "LeBron James",
+      "fpts": 38.75,
+      "ownership": 4.44,
+      "top50_count": 3,
+      "verdict": "OK"
+    },
+    {
+      "name": "Austin Reaves",
+      "fpts": 23.5,
+      "ownership": 9.21,
+      "top50_count": 0,
+      "verdict": "BUST"
+    },
+    {
+      "name": "Nique Clifford",
+      "fpts": 43.75,
+      "ownership": 11.0,
+      "top50_count": 15,
+      "verdict": "HIT"
+    },
+    {
+      "name": "Cason Wallace",
+      "fpts": 27.0,
+      "ownership": 3.85,
+      "top50_count": 2,
+      "verdict": "OK"
+    },
+    {
+      "name": "Neemias Queta",
+      "fpts": 60.75,
+      "ownership": 3.76,
+      "top50_count": 28,
+      "verdict": "SMASH"
+    }
+  ],
+  "missed_players": [
+    {
+      "name": "Jeremiah Fears",
+      "top50_count": 26,
+      "ownership": 14.8
+    },
+    {
+      "name": "Ausar Thompson",
+      "top50_count": 24,
+      "ownership": 16.42
+    },
+    {
+      "name": "Tristan da Silva",
+      "top50_count": 23,
+      "ownership": 24.43
+    },
+    {
+      "name": "Jrue Holiday",
+      "top50_count": 20,
+      "ownership": 41.05
+    },
+    {
+      "name": "Andre Drummond",
+      "top50_count": 19,
+      "ownership": 16.53
+    },
+    {
+      "name": "Dejounte Murray",
+      "top50_count": 15,
+      "ownership": 24.26
+    },
+    {
+      "name": "Jonathan Kuminga",
+      "top50_count": 13,
+      "ownership": 10.6
+    },
+    {
+      "name": "Jaylen Brown",
+      "top50_count": 12,
+      "ownership": 15.67
+    },
+    {
+      "name": "Tobias Harris",
+      "top50_count": 12,
+      "ownership": 8.43
+    },
+    {
+      "name": "Brandon Williams",
+      "top50_count": 11,
+      "ownership": 33.57
+    }
+  ],
+  "ownership_accuracy": [],
+  "lessons": [
+    "Jrue Holiday fade was wrong - appeared in 6/10 top lineups despite 41.0% ownership.",
+    "Brandon Williams fade was wrong - appeared in 4/10 top lineups despite 33.6% ownership.",
+    "Luka Doncic fade was wrong - appeared in 2/10 top lineups despite 30.0% ownership.",
+    "Neemias Queta at 3.8% ownership was a strong leverage play (28/50 top lineups).",
+    "Marcus Smart at 1.6% ownership was a strong leverage play (6/50 top lineups).",
+    "Austin Reaves at 9.2% ownership failed to gain traction (0/50 top lineups).",
+    "Process is competitive in this field; preserve core construction logic."
+  ],
+  "chalk_fades": {
+    "correct": [],
+    "incorrect": [
+      "Brandon Williams",
+      "Jrue Holiday",
+      "Kawhi Leonard",
+      "Luka Doncic"
+    ]
+  },
+  "tags": [
+    "top-5-pct",
+    "cashed",
+    "leverage-hit",
+    "leverage-miss",
+    "chalk-fade-miss"
+  ],
+  "analysis": {
+    "top50_size": 50,
+    "top10_size": 10,
+    "chalk_threshold": 25.0,
+    "leverage_threshold": 10.0,
+    "gaps": {
+      "to_first": 47.25,
+      "to_top10": 33.0,
+      "to_cash": 0.0
+    },
+    "chalk_that_hit": [
+      {
+        "name": "Jrue Holiday",
+        "ownership": 41.05,
+        "top10_count": 6,
+        "had_player": false
+      },
+      {
+        "name": "Donovan Clingan",
+        "ownership": 42.59,
+        "top10_count": 4,
+        "had_player": true
+      },
+      {
+        "name": "Brandon Williams",
+        "ownership": 33.57,
+        "top10_count": 4,
+        "had_player": false
+      },
+      {
+        "name": "Luka Doncic",
+        "ownership": 30.02,
+        "top10_count": 2,
+        "had_player": false
+      },
+      {
+        "name": "Kawhi Leonard",
+        "ownership": 28.99,
+        "top10_count": 1,
+        "had_player": false
+      }
+    ],
+    "leverage_that_worked": [
+      {
+        "name": "Marcus Smart",
+        "fpts": 28.25,
+        "ownership": 1.58,
+        "top50_count": 6,
+        "verdict": "OK"
+      },
+      {
+        "name": "LeBron James",
+        "fpts": 38.75,
+        "ownership": 4.44,
+        "top50_count": 3,
+        "verdict": "OK"
+      },
+      {
+        "name": "Cason Wallace",
+        "fpts": 27.0,
+        "ownership": 3.85,
+        "top50_count": 2,
+        "verdict": "OK"
+      },
+      {
+        "name": "Neemias Queta",
+        "fpts": 60.75,
+        "ownership": 3.76,
+        "top50_count": 28,
+        "verdict": "SMASH"
+      }
+    ],
+    "leverage_that_failed": [
+      {
+        "name": "Austin Reaves",
+        "fpts": 23.5,
+        "ownership": 9.21,
+        "top50_count": 0,
+        "verdict": "BUST"
+      }
+    ],
+    "top50_player_counts": [
+      {
+        "name": "Neemias Queta",
+        "count": 28,
+        "ownership": 3.76
+      },
+      {
+        "name": "Jeremiah Fears",
+        "count": 26,
+        "ownership": 14.8
+      },
+      {
+        "name": "Ausar Thompson",
+        "count": 24,
+        "ownership": 16.42
+      },
+      {
+        "name": "Tristan da Silva",
+        "count": 23,
+        "ownership": 24.43
+      },
+      {
+        "name": "Jrue Holiday",
+        "count": 20,
+        "ownership": 41.05
+      },
+      {
+        "name": "Andre Drummond",
+        "count": 19,
+        "ownership": 16.53
+      },
+      {
+        "name": "Donovan Clingan",
+        "count": 15,
+        "ownership": 42.59
+      },
+      {
+        "name": "Dejounte Murray",
+        "count": 15,
+        "ownership": 24.26
+      },
+      {
+        "name": "Nique Clifford",
+        "count": 15,
+        "ownership": 11.0
+      },
+      {
+        "name": "Jonathan Kuminga",
+        "count": 13,
+        "ownership": 10.6
+      },
+      {
+        "name": "Jaylen Brown",
+        "count": 12,
+        "ownership": 15.67
+      },
+      {
+        "name": "Tobias Harris",
+        "count": 12,
+        "ownership": 8.43
+      },
+      {
+        "name": "Luka Doncic",
+        "count": 11,
+        "ownership": 30.02
+      },
+      {
+        "name": "Brandon Williams",
+        "count": 11,
+        "ownership": 33.57
+      },
+      {
+        "name": "Tyrese Maxey",
+        "count": 11,
+        "ownership": 8.9
+      },
+      {
+        "name": "VJ Edgecombe",
+        "count": 11,
+        "ownership": 9.71
+      },
+      {
+        "name": "Cade Cunningham",
+        "count": 9,
+        "ownership": 9.97
+      },
+      {
+        "name": "Dominick Barlow",
+        "count": 9,
+        "ownership": 12.82
+      },
+      {
+        "name": "Kawhi Leonard",
+        "count": 8,
+        "ownership": 28.99
+      },
+      {
+        "name": "Dyson Daniels",
+        "count": 8,
+        "ownership": 10.3
+      },
+      {
+        "name": "Shai Gilgeous-Alexander",
+        "count": 7,
+        "ownership": 6.11
+      },
+      {
+        "name": "Marcus Smart",
+        "count": 6,
+        "ownership": 1.58
+      },
+      {
+        "name": "Desmond Bane",
+        "count": 6,
+        "ownership": 17.37
+      },
+      {
+        "name": "Saddiq Bey",
+        "count": 6,
+        "ownership": 21.51
+      },
+      {
+        "name": "Precious Achiuwa",
+        "count": 6,
+        "ownership": 18.31
+      },
+      {
+        "name": "John Collins",
+        "count": 5,
+        "ownership": 2.08
+      },
+      {
+        "name": "Caleb Martin",
+        "count": 5,
+        "ownership": 18.24
+      },
+      {
+        "name": "Max Christie",
+        "count": 4,
+        "ownership": 15.32
+      },
+      {
+        "name": "Paolo Banchero",
+        "count": 4,
+        "ownership": 8.43
+      },
+      {
+        "name": "Wendell Carter Jr.",
+        "count": 3,
+        "ownership": 8.08
+      },
+      {
+        "name": "LeBron James",
+        "count": 3,
+        "ownership": 4.44
+      },
+      {
+        "name": "Luke Kennard",
+        "count": 3,
+        "ownership": 2.56
+      },
+      {
+        "name": "AJ Johnson",
+        "count": 3,
+        "ownership": 12.52
+      },
+      {
+        "name": "Chet Holmgren",
+        "count": 3,
+        "ownership": 3.44
+      },
+      {
+        "name": "Onyeka Okongwu",
+        "count": 3,
+        "ownership": 1.45
+      },
+      {
+        "name": "Derrick Jones Jr.",
+        "count": 3,
+        "ownership": 4.2
+      },
+      {
+        "name": "Jalen Duren",
+        "count": 2,
+        "ownership": 13.66
+      },
+      {
+        "name": "Karlo Matkovic",
+        "count": 2,
+        "ownership": 9.1
+      },
+      {
+        "name": "Derrick White",
+        "count": 2,
+        "ownership": 1.38
+      },
+      {
+        "name": "Jalen Suggs",
+        "count": 2,
+        "ownership": 2.3
+      },
+      {
+        "name": "Sam Hauser",
+        "count": 2,
+        "ownership": 2.38
+      },
+      {
+        "name": "Isaiah Joe",
+        "count": 2,
+        "ownership": 1.13
+      },
+      {
+        "name": "Scoot Henderson",
+        "count": 2,
+        "ownership": 9.85
+      },
+      {
+        "name": "Cason Wallace",
+        "count": 2,
+        "ownership": 3.85
+      },
+      {
+        "name": "Baylor Scheierman",
+        "count": 2,
+        "ownership": 1.43
+      },
+      {
+        "name": "Jevon Carter",
+        "count": 1,
+        "ownership": 11.52
+      },
+      {
+        "name": "Duncan Robinson",
+        "count": 1,
+        "ownership": 2.26
+      },
+      {
+        "name": "Adem Bona",
+        "count": 1,
+        "ownership": 1.53
+      },
+      {
+        "name": "Klay Thompson",
+        "count": 1,
+        "ownership": 17.34
+      },
+      {
+        "name": "Vit Krejci",
+        "count": 1,
+        "ownership": 2.7
+      }
+    ],
+    "field_ownership": {
+      "Neemias Queta": 3.7642,
+      "Jaylen Brown": 15.6687,
+      "Cade Cunningham": 9.9663,
+      "Dominick Barlow": 12.8226,
+      "Jrue Holiday": 41.0487,
+      "Ausar Thompson": 16.4235,
+      "Jevon Carter": 11.5169,
+      "Jeremiah Fears": 14.8016,
+      "Donovan Clingan": 42.589,
+      "John Collins": 2.081,
+      "Dejounte Murray": 24.2579,
+      "Tobias Harris": 8.426,
+      "Tristan da Silva": 24.4313,
+      "Max Christie": 15.3218,
+      "Luka Doncic": 30.0214,
+      "Marcus Smart": 1.5811,
+      "Wendell Carter Jr.": 8.0792,
+      "Brandon Williams": 33.5714,
+      "Desmond Bane": 17.3722,
+      "Saddiq Bey": 21.5138,
+      "Tyrese Maxey": 8.8952,
+      "Nique Clifford": 10.9966,
+      "Shai Gilgeous-Alexander": 6.1104,
+      "Paolo Banchero": 8.426,
+      "Andre Drummond": 16.5256,
+      "Kawhi Leonard": 28.9911,
+      "Jalen Duren": 13.6591,
+      "Jonathan Kuminga": 10.5988,
+      "Duncan Robinson": 2.2646,
+      "LeBron James": 4.4374,
+      "Caleb Martin": 18.2393,
+      "Adem Bona": 1.5301,
+      "VJ Edgecombe": 9.7113,
+      "Karlo Matkovic": 9.0993,
+      "Luke Kennard": 2.5604,
+      "Klay Thompson": 17.3416,
+      "Precious Achiuwa": 18.3107,
+      "AJ Johnson": 12.5166,
+      "Vit Krejci": 2.7033,
+      "Brook Lopez": 2.9175,
+      "Nikola Vucevic": 3.907,
+      "Derrick White": 1.3771,
+      "Jalen Suggs": 2.2952,
+      "Chet Holmgren": 3.4377,
+      "Devin Carter": 6.0594,
+      "Onyeka Okongwu": 1.4485,
+      "Jalen Johnson": 9.2421,
+      "Sam Hauser": 2.3768,
+      "Derrick Jones Jr.": 4.2028,
+      "Isaiah Joe": 1.1323,
+      "Scoot Henderson": 9.8541,
+      "Toumani Camara": 12.8736,
+      "Dyson Daniels": 10.303,
+      "Jake LaRavia": 5.0087,
+      "Cason Wallace": 3.8458,
+      "Baylor Scheierman": 1.4281,
+      "Deandre Ayton": 6.141,
+      "Jared McCain": 2.1116,
+      "Herbert Jones": 11.4047,
+      "Ryan Nembhard": 5.7431,
+      "Jett Howard": 0.6631,
+      "Ronald Holland II": 0.8365,
+      "Daniel Gafford": 8.3444,
+      "CJ McCollum": 3.5601,
+      "Jock Landale": 0.7855,
+      "Alex Caruso": 1.1221,
+      "Jordan Miller": 0.153,
+      "Kris Dunn": 1.6118,
+      "Bennedict Mathurin": 12.8838,
+      "Dwight Powell": 1.0915,
+      "Moritz Wagner": 1.6526,
+      "Isaiah Hartenstein": 5.1209,
+      "Malik Monk": 0.8365,
+      "Nickeil Alexander-Walker": 0.7855,
+      "Austin Reaves": 9.2115,
+      "Kris Murray": 10.8844,
+      "Maxime Raynaud": 2.3666,
+      "Killian Hayes": 0.6937,
+      "Matisse Thybulle": 1.4995,
+      "Russell Westbrook": 2.5094,
+      "Jerami Grant": 18.9024,
+      "Quentin Grimes": 10.762,
+      "Derik Queen": 1.3873,
+      "Paul Reed": 1.1017,
+      "Bryce McGowens": 3.4683,
+      "Jaylin Williams": 1.9586,
+      "Kelly Oubre Jr.": 4.6618,
+      "Jonathan Isaac": 0.3774,
+      "Jarred Vanderbilt": 0.2244,
+      "Trey Murphy III": 1.4587,
+      "Zaccharie Risacher": 0.7141,
+      "Corey Kispert": 1.826,
+      "Yves Missi": 0.1326,
+      "Khris Middleton": 5.8758,
+      "Luguentz Dort": 1.2955,
+      "Buddy Hield": 0.1122,
+      "Moussa Cisse": 0.6121,
+      "Rui Hachimura": 1.6526,
+      "DeMar DeRozan": 0.5713,
+      "Caris LeVert": 0.2346,
+      "Sidy Cissoko": 0.1224,
+      "Aaron Wiggins": 0.9793,
+      "Yanic Konan Niederhauser": 0.7243,
+      "Trendon Watford": 0.3672,
+      "Kobe Sanders": 0.0816,
+      "Daeqwon Plowden": 0.7549,
+      "Daniss Jenkins": 0.4794,
+      "Payton Pritchard": 1.7546,
+      "Nicolas Batum": 0.1122,
+      "Hugo Gonzalez": 0.5815,
+      "Jordan Walsh": 0.1836,
+      "DeAndre Jordan": 0.8059,
+      "Jaxson Hayes": 0.1938,
+      "Mouhamed Gueye": 0.1734,
+      "Jordan Poole": 0.8161,
+      "Caleb Love": 0.4386,
+      "Dalton Knecht": 0.0408,
+      "Drew Eubanks": 0.0714,
+      "Miles Kelly": 0.255,
+      "Bogdan Bogdanovic": 0.153,
+      "Cameron Payne": 0.1326,
+      "Kevin Huerter": 0.255,
+      "Maxi Kleber": 0.0408,
+      "Asa Newell": 0.0204,
+      "Isaiah Jackson": 0.0408,
+      "Luka Garza": 0.0204,
+      "Nick Smith Jr.": 0.0408,
+      "Javonte Green": 0.0408,
+      "Kenrich Williams": 0.1632,
+      "Gabe Vincent": 0.0102,
+      "Jabari Walker": 0.0306,
+      "Goga Bitadze": 0.0204,
+      "Doug McDermott": 0.0306,
+      "Patrick Baldwin Jr.": 0.0102,
+      "Ron Harper Jr.": 0.0204,
+      "Justin Edwards": 0.0306,
+      "Keaton Wallace": 0.0204,
+      "Naji Marshall": 0.1326,
+      "Darius Garland": 0.0102,
+      "Tolu Smith": 0.0102,
+      "Wendell Moore Jr.": 0.0102,
+      "Robert Williams": 0.0204,
+      "Marjon Beauchamp": 0.0204,
+      "Hansen Yang": 0.0306,
+      "Drew Timme": 0.0204,
+      "Zion Williamson": 0.0204,
+      "Anthony Black": 0.0102,
+      "Kevon Looney": 0.0102,
+      "Kobe Bufkin": 0.0204,
+      "Bronny James": 0.0306
+    }
+  }
+}
