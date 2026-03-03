@@ -8,6 +8,7 @@ player simulation cards + leverage metrics, and outputs constrained GPP lineups.
 from __future__ import annotations
 
 import argparse
+import unicodedata
 import json
 import re
 import sys
@@ -36,6 +37,13 @@ REQUIRED_COLUMNS = [
     "HotCold_Pct",
     "HotCold_Flag",
 ]
+
+
+def normalize_name(name: str) -> str:
+    """Normalize player name: strip diacritics (ć→c, č→c, ü→u) for cross-source matching."""
+    nfkd = unicodedata.normalize('NFKD', name)
+    return ''.join(c for c in nfkd if not unicodedata.combining(c))
+
 
 BASE_POSITIONS = {"PG", "SG", "SF", "PF", "C"}
 ROSTER_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
@@ -377,7 +385,7 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
             name = str(names[i])
             team = str(teams[i])
             
-            pac = pac_lookup.get(name)
+            pac = pac_lookup.get(name) or pac_lookup.get(normalize_name(name))
             if not pac:
                 continue
             
@@ -545,7 +553,7 @@ def compute_injury_cascade(
         # Players listed with status indicating OUT, or
         # Stars missing from the slate who normally play for teams on slate
         slate_teams = set(str(t) for t in np.atleast_1d(np.asarray(teams)))
-        slate_names = set(str(n) for n in np.atleast_1d(np.asarray(names)))
+        slate_names = set(normalize_name(str(n)) for n in np.atleast_1d(np.asarray(names)))
         
         if injured_players is None:
             injured_players = []
@@ -558,7 +566,7 @@ def compute_injury_cascade(
         
         auto_detected = []
         for star, team in star_rows:
-            if star not in slate_names:
+            if normalize_name(star) not in slate_names:
                 auto_detected.append(star)
         
         all_injured = set(injured_players) | set(auto_detected)
@@ -581,7 +589,7 @@ def compute_injury_cascade(
                 # Find this teammate on the slate
                 names_arr = np.atleast_1d(np.asarray(names))
                 for i in range(n):
-                    if str(names_arr[i]) == teammate:
+                    if normalize_name(str(names_arr[i])) == normalize_name(teammate):
                         # Scale boost by confidence (more games = more confidence)
                         confidence = min(games / 10.0, 1.0)  # caps at 10 games
                         scaled_boost = boost * confidence * gpp_strength * 0.5
@@ -1738,6 +1746,18 @@ def main() -> int:
 
     start = time.perf_counter()
     rng = np.random.default_rng(42)
+
+    # Phase 0: Slate coverage validation — ensure all players matched in our DBs
+    try:
+        from slate_validator import validate_slate
+        coverage = validate_slate(args.csv_path, verbose=True)
+        if coverage['unresolved']:
+            print(f"  ⚠️  Continuing with {len(coverage['unresolved'])} unresolved players — "
+                  "they'll miss PAC/cascade/sieve signals")
+    except ImportError:
+        pass  # validator not available, skip Phase 0
+    except Exception as e:
+        print(f"  ⚠️  Slate validator error: {e} — continuing without validation")
 
     df = load_and_validate(args.csv_path)
     slate_type = detect_slate_type(int(df["GameKey"].nunique()))
