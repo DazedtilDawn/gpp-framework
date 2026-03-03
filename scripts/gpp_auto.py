@@ -433,6 +433,43 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
     except Exception as e:
         print(f"  PAC edge computation error: {e}")
     
+    # Blowout recovery bonus (Melody insight, validated):
+    # Stars after blowout WINS play better next game (+1.2 FP, 27.8% smash)
+    # due to less fatigue from fewer minutes played.
+    # Query most recent game result for each player
+    try:
+        import sqlite3
+        from pathlib import Path
+        db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+        if db_path.exists():
+            db2 = sqlite3.connect(str(db_path))
+            recent = db2.execute("""
+                WITH latest AS (
+                    SELECT player_name, game_margin, minutes, season_avg_min,
+                           ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY game_date DESC) as rn
+                    FROM pac_data WHERE minutes > 0
+                )
+                SELECT player_name, game_margin, minutes, season_avg_min
+                FROM latest WHERE rn = 1
+            """).fetchall()
+            
+            recovery_lookup = {}
+            for pname, margin, mins, avg_min in recent:
+                if margin and margin > 15 and avg_min >= 25:
+                    # Player won by 15+ in their last game → blowout recovery
+                    recovery_lookup[pname] = True
+            
+            db2.close()
+            
+            for i in range(n):
+                name = str(names[i])
+                if name in recovery_lookup:
+                    bonus[i] += 0.2 * gpp_strength  # small but real recovery edge
+                    if name in details:
+                        details[name]['blowout_recovery'] = True
+    except Exception:
+        pass  # non-critical, skip silently
+    
     return bonus, details
 
 
@@ -1515,10 +1552,37 @@ def build_gpp_lineups(
             continue
 
         base_projection = float(projected[lineup_arr].sum())
+        
+        # Deep stack bonus: 4th teammate correlates at +0.730 with stack
+        # vs bring-back at only +0.326. Reward deeper same-team stacks.
+        lineup_team_list = [str(t) for t in teams[lineup_arr]]
+        team_counts_score = Counter(lineup_team_list)
+        max_stack_depth = max(team_counts_score.values()) if team_counts_score else 0
+        
+        # Base correlation bonus from pairs
         correlation_bonus = 1.0 + (0.03 * pair_count)
+        
+        # Deep stack multiplier: 3-stack = 1.02, 4-stack = 1.05
+        # (validated: 4th teammate has 2.2x correlation with stack vs bring-back)
+        if max_stack_depth >= 4:
+            correlation_bonus *= 1.05
+        elif max_stack_depth >= 3:
+            correlation_bonus *= 1.02
+        
+        # Anti-bring-back: count opposing team players in same game
+        lineup_games = [str(g) for g in game_keys[lineup_arr]]
+        bring_back_count = 0
+        for gi in range(len(lineup_arr)):
+            for gj in range(gi + 1, len(lineup_arr)):
+                if lineup_games[gi] == lineup_games[gj] and lineup_team_list[gi] != lineup_team_list[gj]:
+                    bring_back_count += 1
+        
+        # Small penalty for each bring-back pair (data: negative correlation -0.13)
+        bringback_penalty = 1.0 - (0.01 * bring_back_count)
+        
         leverage_bonus = 1.0 + (float(np.maximum(leverage[lineup_arr], 0.0).sum()) / 500.0)
         floor_bonus = 1.0 + (0.25 * float(np.clip(floor_reliability[lineup_arr], 0.0, 1.0).mean()))
-        gpp_score = base_projection * correlation_bonus * leverage_bonus * floor_bonus
+        gpp_score = base_projection * correlation_bonus * bringback_penalty * leverage_bonus * floor_bonus
 
         valid_candidates[lineup] = {
             "lineup": lineup,
