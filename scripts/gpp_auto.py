@@ -47,6 +47,65 @@ def normalize_name(name: str) -> str:
     return ''.join(c for c in nfkd if not unicodedata.combining(c))
 
 
+
+BACKTEST_DB_ENV = "GPP_BACKTEST_DB"
+
+
+def get_backtest_db_path() -> Path:
+    """Return backtest DB path, allowing runtime override via env."""
+    env = os.environ.get(BACKTEST_DB_ENV)
+    if env:
+        return Path(env).expanduser()
+    return Path(__file__).resolve().parent.parent / "data" / "stats" / "backtest.db"
+
+
+def resolve_backtest_db_path(csv_path: str, explicit_db_path: str = "") -> Path:
+    """Resolve best backtest DB path for current run.
+
+    Priority:
+      1) --db-path explicit
+      2) GPP_BACKTEST_DB env
+      3) script-relative data/stats/backtest.db
+      4) csv-relative ancestor candidates (.../data/stats/backtest.db)
+      5) cwd-relative data/stats/backtest.db
+    """
+    candidates = []
+
+    if explicit_db_path:
+        candidates.append(Path(explicit_db_path).expanduser())
+
+    env = os.environ.get(BACKTEST_DB_ENV)
+    if env:
+        candidates.append(Path(env).expanduser())
+
+    candidates.append(Path(__file__).resolve().parent.parent / "data" / "stats" / "backtest.db")
+
+    try:
+        cp = Path(csv_path).expanduser().resolve()
+        for parent in [cp.parent, *cp.parents]:
+            candidates.append(parent / "data" / "stats" / "backtest.db")
+    except Exception:
+        pass
+
+    candidates.append(Path.cwd() / "data" / "stats" / "backtest.db")
+
+    # de-duplicate preserving order
+    seen = set()
+    uniq = []
+    for c in candidates:
+        key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(c)
+
+    for c in uniq:
+        if c.exists():
+            return c
+
+    return uniq[0] if uniq else get_backtest_db_path()
+
+
 BASE_POSITIONS = {"PG", "SG", "SF", "PF", "C"}
 ROSTER_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
 SLOT_ELIGIBLE = {
@@ -153,6 +212,8 @@ def parse_args() -> argparse.Namespace:
                         help="Minimum individual player salary (default: $3,500)")
     parser.add_argument("--exclude-players", type=str, default="",
                         help="Comma-separated player names to hard-exclude before optimization")
+    parser.add_argument("--db-path", type=str, default="",
+                        help="Optional explicit backtest.db path override")
     return parser.parse_args()
 
 
@@ -435,7 +496,7 @@ def compute_surprise_edge(df: pd.DataFrame, gpp_strength: float = 0.3) -> Tuple[
     """
     import sqlite3
 
-    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    db_path = get_backtest_db_path()
     n = len(df)
     if not db_path.exists() or n == 0:
         return np.zeros(n, dtype=float), df["Ceiling"].to_numpy(dtype=float), {}
@@ -549,7 +610,7 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
     import sqlite3
     from pathlib import Path
     
-    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    db_path = get_backtest_db_path()
     n = len(names)
     bonus = np.zeros(n, dtype=float)
     details = {}
@@ -671,7 +732,7 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
     try:
         import sqlite3
         from pathlib import Path
-        db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+        db_path = get_backtest_db_path()
         if db_path.exists():
             db2 = sqlite3.connect(str(db_path))
             recent = db2.execute("""
@@ -754,7 +815,7 @@ def compute_injury_cascade(
     import sqlite3
     from pathlib import Path
     
-    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    db_path = get_backtest_db_path()
     n = len(names)
     bonus = np.zeros(n, dtype=float)
     details = {}
@@ -870,7 +931,7 @@ def compute_defensive_sieve(
     import sqlite3
     from pathlib import Path
     
-    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    db_path = get_backtest_db_path()
     n = len(names)
     bonus = np.zeros(n, dtype=float)
     details = {}
@@ -975,7 +1036,7 @@ def compute_team_dynamics(
     import sqlite3
     from pathlib import Path
     
-    db_path = Path(__file__).parent.parent / "data" / "stats" / "backtest.db"
+    db_path = get_backtest_db_path()
     result = {
         'team_correlations': {},
         'game_environments': {},
@@ -2511,7 +2572,7 @@ def main() -> int:
     df, team_dynamics = run_team_dynamics_phase(df, game_env, args.gpp_strength)
 
     # Phase 3.6: Surprise Score Engine — build empirical ceilings + per-player surprise scores
-    _db_path = str(Path(__file__).parent.parent / "data" / "stats" / "backtest.db")
+    _db_path = str(get_backtest_db_path())
     _surprise_table = build_surprise_table(_db_path)
     if _surprise_table:
         print(f"\n=== PHASE 3.6: Surprise Score Engine ===")
@@ -2540,7 +2601,7 @@ def main() -> int:
         _surprise_scores = np.zeros(len(df), dtype=float)
 
         # Projection/L5 pricing-lag signal: load L5 averages from backtest DB
-        _db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'stats', 'backtest.db')
+        _db_path = str(get_backtest_db_path())
         _l5_avgs = compute_l5_averages(list(df["Name"]), _db_path)
 
         # Phase 3.6b: L5 Minutes — rotation safety gate data
