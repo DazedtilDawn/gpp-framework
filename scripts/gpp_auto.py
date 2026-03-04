@@ -8,6 +8,7 @@ player simulation cards + leverage metrics, and outputs constrained GPP lineups.
 from __future__ import annotations
 
 import argparse
+import os
 import unicodedata
 import json
 import re
@@ -148,6 +149,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--strategy", type=str, default="multi",
                         choices=["single", "multi"],
                         help="single = v1-style (best N from one pool), multi = archetype diversity")
+    parser.add_argument("--min-player-salary", type=int, default=3500,
+                        help="Minimum individual player salary (default: $3,500)")
     return parser.parse_args()
 
 
@@ -177,6 +180,14 @@ class LineupArchetype:
     max_ownership_avg: float = 100.0
     max_overlap: int = 5
 
+
+# BARBELL = v1-exact: all weights 1.0, ceiling 0.0, no salary tier constraints
+BARBELL_ARCHETYPE = LineupArchetype(
+    name="barbell", label="⚡ BARBELL",
+    leverage_weight=1.0, correlation_weight=1.0,
+    floor_weight=1.0, ceiling_weight=0.0,
+    max_punts=8, min_mid_salary=0, min_stack_depth=2, max_overlap=4,
+)
 
 GPP_ARCHETYPES = [
     LineupArchetype(
@@ -948,7 +959,8 @@ def compute_defensive_sieve(
 def compute_team_dynamics(
     names: np.ndarray, teams: np.ndarray, games: np.ndarray,
     salaries: np.ndarray, projections: np.ndarray,
-    gpp_strength: float = 0.3
+    gpp_strength: float = 0.3,
+    positions: Optional[np.ndarray] = None,
 ) -> Dict[str, Dict]:
     """Compute team-level dynamics for intelligent stacking + game environment.
     
@@ -1044,6 +1056,7 @@ def compute_team_dynamics(
         _teams = np.atleast_1d(np.asarray(teams))
         _games = np.atleast_1d(np.asarray(games))
         _projs = np.atleast_1d(np.asarray(projections, dtype=float))
+        _positions = np.atleast_1d(np.asarray(positions)) if positions is not None else np.array([''] * len(_teams))
         n = int(_names.shape[0])
         
         game_groups = {}
@@ -1092,19 +1105,39 @@ def compute_team_dynamics(
                 result['ceiling_adjustments'][idx] += adj
         
         # --- STACK TARGETS ---
-        # Best stacking candidates: high correlation + high total proj on this slate
+        # MVP Stack Blueprint: Anchor ($9K+) + Support ($6.5-9K) + Catalyst (high SurpriseScore)
+        # Best stacking candidates: high correlation × environment multiplier
+        # Bring-back removed: r=0.061 correlation (noise), costs 12.8 FP vs best-available
+        _slate_teams_set = set(str(t) for t in _teams)
+        _positions_by_team: Dict[str, set] = {}
+        for idx, team in enumerate(_teams):
+            t = str(team)
+            pos = str(_positions[idx]) if idx < len(_positions) else ''
+            if t not in _positions_by_team:
+                _positions_by_team[t] = set()
+            _positions_by_team[t].add(pos)
+
         for game_key, env in result['game_environments'].items():
             for team in env['teams']:
                 corr = result['team_correlations'].get(team, 0.40)
                 # Stack score = correlation × environment multiplier
                 stack_score = corr * env['ceiling_mult']
+
+                # MVP Stack Blueprint: bonus for C-PG pair (anchor+support archetype)
+                # +5% bonus when team has both C and PG on slate
+                team_positions = _positions_by_team.get(team, set())
+                has_c_pg_pair = ('C' in team_positions and 'PG' in team_positions)
+                if has_c_pg_pair:
+                    stack_score *= 1.05  # +5% bonus for C-PG anchor+support pair
+
                 # Only add if team is actually on this slate
-                if team in set(str(t) for t in _teams):
+                if team in _slate_teams_set:
                     result['stack_targets'][team] = {
                         'correlation': round(corr, 3),
                         'environment': env['environment'],
                         'stack_score': round(stack_score, 3),
                         'game': game_key,
+                        'has_c_pg_pair': has_c_pg_pair,
                     }
     
     except Exception as e:
@@ -1241,6 +1274,7 @@ def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: floa
         salaries=df["Salary"].to_numpy(dtype=float),
         projections=df["Projected"].to_numpy(dtype=float),
         gpp_strength=effective_strength,
+        positions=df["Position"].to_numpy() if "Position" in df.columns else (df["Pos"].to_numpy() if "Pos" in df.columns else None),
     )
     
     # Defensive sieve detection
@@ -1278,8 +1312,8 @@ def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: floa
     else:
         print(f"\n  💉 No injury cascades detected (all expected stars on slate)")
     
-    # Store team correlations on the DataFrame for Phase 4
-    df._team_correlations = dynamics['team_correlations']
+    # Store team correlations on DataFrame metadata for Phase 4
+    df.attrs['team_correlations'] = dynamics['team_correlations']
     
     # Apply ceiling adjustments from game environment
     df["EnvCeilAdj"] = dynamics['ceiling_adjustments']
@@ -1348,9 +1382,10 @@ def build_correlation_matrix(teams: np.ndarray, games: np.ndarray,
     
     Instead of generic +0.20 for all same-team pairs, uses measured
     #1/#2 scorer correlations per team (e.g. BKN=0.77, DEN=0.30).
-    Opposing team (bring-back) correlation is slightly negative (-0.05)
-    based on backtest analysis showing -0.13 to -0.18 raw correlation.
+    Bring-back removed: r=0.061 correlation (noise), costs 12.8 FP vs best-available.
+    Opposing team players have ZERO correlation (not negative, not positive).
     """
+    # Bring-back removed: r=0.061 correlation (noise), costs 12.8 FP vs best-available
     n_players = len(teams)
     corr = np.eye(n_players, dtype=float)
     off_diag = ~np.eye(n_players, dtype=bool)
@@ -1368,17 +1403,12 @@ def build_correlation_matrix(teams: np.ndarray, games: np.ndarray,
                     dfs_corr = 0.05 + (team_corr * 0.28)
                     corr[i, j] = dfs_corr
                     corr[j, i] = dfs_corr
-                elif games[i] == games[j]:
-                    # Opposing team: slightly negative (bring-back penalty)
-                    # Data shows -0.13 to -0.18 raw correlation
-                    corr[i, j] = -0.02
-                    corr[j, i] = -0.02
+                # opposing team: 0.0 (bring-back removed, r=0.061 is noise)
     else:
         # Fallback to generic
         same_team = teams[:, None] == teams[None, :]
-        same_game = games[:, None] == games[None, :]
         corr += 0.20 * (same_team & off_diag)
-        corr += 0.10 * (same_game & (~same_team) & off_diag)
+        # No opposing-team correlation term — bring-back removed (r=0.061, noise)
     
     return nearest_psd_correlation(corr)
 
@@ -1393,7 +1423,7 @@ def run_correlated_simulations(
     games = df["GameKey"].to_numpy(dtype=str)
     
     # Use real team correlations if available (stored by Phase 3.5)
-    team_corr_data = getattr(df, '_team_correlations', None)
+    team_corr_data = df.attrs.get('team_correlations')
     corr = build_correlation_matrix(teams, games, team_corr_data)
     chol = np.linalg.cholesky(corr)
 
@@ -1482,7 +1512,7 @@ def build_greedy_optimal_lineup(
     rng: np.random.Generator,
 ) -> Optional[Tuple[int, ...]]:
     n_players = len(sim_scores)
-    global_min_salary = float(salaries.min())
+    global_min_salary = max(float(salaries.min()), 3500.0)
     global_max_salary = float(salaries.max())
 
     orders = [
@@ -1799,6 +1829,81 @@ def build_surprise_table(db_path: str) -> Dict[tuple, Tuple[float, float, int]]:
     return result
 
 
+
+
+def compute_l5_averages(players: list, db_path: str) -> dict:
+    """Compute last-5-game average FP for each player from backtest DB.
+    
+    Returns dict mapping normalized player name -> (l5_avg, proj_l5_ratio) where
+    proj_l5_ratio = projected / l5_avg. Used as a pricing-lag signal for Surprise Score.
+    
+    If a player has no history, defaults to proj_l5_ratio=1.0 (neutral).
+    """
+    import sqlite3
+    from pathlib import Path
+
+    result = {}
+    db = Path(db_path)
+    if not db.exists():
+        return result
+
+    try:
+        conn = sqlite3.connect(str(db))
+        for player in players:
+            name = player.get("name", player) if isinstance(player, dict) else str(player)
+            name_norm = name.strip().lower()
+            rows = conn.execute("""
+                SELECT actual_fp FROM backtest
+                WHERE LOWER(TRIM(name)) = ?
+                  AND actual_fp IS NOT NULL
+                ORDER BY game_date DESC
+                LIMIT 5
+            """, (name_norm,)).fetchall()
+            if rows and len(rows) >= 1:
+                l5_avg = float(sum(r[0] for r in rows) / len(rows))
+                result[name_norm] = l5_avg
+        conn.close()
+    except Exception:
+        pass
+
+    return result
+
+
+def compute_l5_minutes(players: list, db_path: str) -> dict:
+    """Compute last-5-game average minutes for each player from pac_data DB.
+
+    Returns dict mapping normalized player name -> l5_avg_minutes.
+    Used as a rotation safety gate (exclude <8 min avg players).
+    """
+    import sqlite3
+    from pathlib import Path
+
+    result = {}
+    db = Path(db_path)
+    if not db.exists():
+        return result
+
+    try:
+        conn = sqlite3.connect(str(db))
+        for player in players:
+            name = player.get("name", player) if isinstance(player, dict) else str(player)
+            name_norm = name.strip().lower()
+            rows = conn.execute("""
+                SELECT minutes FROM pac_data
+                WHERE LOWER(TRIM(player_name)) = ?
+                  AND minutes IS NOT NULL
+                ORDER BY game_date DESC
+                LIMIT 5
+            """, (name_norm,)).fetchall()
+            if rows and len(rows) >= 1:
+                l5_avg = float(sum(r[0] for r in rows) / len(rows))
+                result[name_norm] = l5_avg
+        conn.close()
+    except Exception:
+        pass
+
+    return result
+
 def compute_empirical_ceiling(projected: float, ceiling: float, salary: float,
                                cascade_active: bool, hotcold_pct: float,
                                surprise_table: Dict[tuple, Tuple[float, float, int]]) -> float:
@@ -1817,72 +1922,6 @@ def compute_empirical_ceiling(projected: float, ceiling: float, salary: float,
     surprise_rate, avg_magnitude, _ = surprise_table.get(key, (0.15, 8.0, 0))
     empirical = projected + (surprise_rate * avg_magnitude * 3.0)
     return max(empirical, ceiling)  # never go below LineStar ceiling
-
-
-def compute_proj_l5_multipliers(
-    names: np.ndarray,
-    projected: np.ndarray,
-    db_path: str,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute projection-vs-L5 pricing-lag multipliers.
-
-    Signal from MVP analysis:
-      proj/L5 < 0.70 => +40%
-      proj/L5 < 0.85 => +20%
-      proj/L5 > 1.15 => -15%
-    """
-    import sqlite3
-
-    n = len(names)
-    mult = np.ones(n, dtype=float)
-    l5_vals = np.full(n, np.nan, dtype=float)
-
-    db = Path(db_path)
-    if not db.exists() or n == 0:
-        return mult, l5_vals
-
-    try:
-        conn = sqlite3.connect(str(db))
-        rows = conn.execute(
-            """
-            SELECT name, AVG(actual_fp) AS l5_avg
-            FROM (
-              SELECT name, actual_fp,
-                     ROW_NUMBER() OVER (PARTITION BY name ORDER BY period_date DESC, id DESC) AS rn
-              FROM backtest
-              WHERE actual_fp IS NOT NULL
-            )
-            WHERE rn <= 5
-            GROUP BY name
-            """
-        ).fetchall()
-        conn.close()
-
-        lookup: Dict[str, float] = {}
-        for name, l5 in rows:
-            if l5 is None:
-                continue
-            lookup[normalize_name(str(name)).strip().lower()] = float(l5)
-
-        for i in range(n):
-            nm = normalize_name(str(names[i])).strip().lower()
-            l5 = lookup.get(nm)
-            if l5 is None or l5 <= 0:
-                continue
-            l5_vals[i] = l5
-            ratio = float(projected[i] / max(l5, 1e-6))
-            if ratio < 0.70:
-                mult[i] = 1.40
-            elif ratio < 0.85:
-                mult[i] = 1.20
-            elif ratio > 1.15:
-                mult[i] = 0.85
-            else:
-                mult[i] = 1.00
-    except Exception:
-        return np.ones(n, dtype=float), np.full(n, np.nan, dtype=float)
-
-    return mult, l5_vals
 
 
 
@@ -1915,6 +1954,7 @@ def build_gpp_lineups(
     proj_own = df["ProjOwn"].to_numpy(dtype=float)
     ceiling = df["Ceiling"].to_numpy(dtype=float)
     hotcold_flag = df["HotCold_Flag"].to_numpy(dtype=str)
+    stack_target_bonus = df["StackTargetBonus"].to_numpy(dtype=float) if "StackTargetBonus" in df.columns else np.ones(n_players, dtype=float)
     floor_ratio = np.clip(df["Floor"].to_numpy(dtype=float) / np.clip(projected, 1e-6, None), 0.0, None)
     floor_reliability = np.clip((floor_ratio - 0.45) / 0.45, 0.0, 1.0)
 
@@ -1936,6 +1976,21 @@ def build_gpp_lineups(
         dnp_names = [str(names[i]) for i in range(n_players) if dnp_mask[i]]
         print(f"  ⛔ DNP Filter: excluding {dnp_count} high-risk players: {', '.join(dnp_names)}")
 
+    # Rotation Safety Gate — exclude non-rotation players (L5 avg < 8 min → deep bench / DNP risk)
+    if 'L5_Minutes' in df.columns:
+        l5_min = df['L5_Minutes'].to_numpy(dtype=float)
+        # Hard exclude: L5 avg < 8 min and > 0 (0.0 = no data, skip)
+        rotation_exclude = (l5_min < 8.0) & (l5_min > 0.0)
+        rot_count = int(rotation_exclude.sum())
+        if rot_count > 0:
+            rot_names = [str(names[i]) for i in range(n_players) if rotation_exclude[i]]
+            print(f"  ⛔ Rotation Filter: excluding {rot_count} non-rotation players (<8 L5 min): {', '.join(rot_names)}")
+        # Soft penalize: L5 avg 8–14 min (limited role, reduced ceiling)
+        rotation_risk = (l5_min >= 8.0) & (l5_min < 14.0)
+        dnp_mask = dnp_mask | rotation_exclude
+    else:
+        rotation_risk = np.zeros(n_players, dtype=bool)
+
     # 1C: Low-own + ceiling leverage mask (at least 1 per lineup)
     leverage_play_mask = (proj_own < 5.0) & (ceiling > 35.0)
     n_leverage_plays = int(leverage_play_mask.sum())
@@ -1953,6 +2008,16 @@ def build_gpp_lineups(
     floor_mult = np.clip(1.0 + (0.35 * floor_reliability), 0.75, 1.35)
 
     weights = optimal_component * leverage_component * hot_boost * floor_mult
+    # Rotation risk: soft penalty for players with L5 avg 8–14 minutes (0.7x weight)
+    if 'rotation_risk' in dir():
+        weights[rotation_risk] *= 0.7
+    # Salary floor soft penalty: players under $3,500 get 0.5x sampling weight
+    cheap_punt_mask = salaries < 3500.0
+    weights[cheap_punt_mask] *= 0.5
+    # P0: Inject stack target affinity into sampling — ensures top target teams
+    # are adequately represented in the candidate pool (Forge/Catalyst consensus)
+    if "StackTargetBonus" in df.columns:
+        weights = weights * df["StackTargetBonus"].to_numpy(dtype=float)
     # 1A: Zero out DNP candidates entirely from candidate pool
     weights[dnp_mask] = 0.0
     if float(weights.sum()) <= 0:
@@ -1960,19 +2025,63 @@ def build_gpp_lineups(
         weights[dnp_mask] = 0.0
     weights = weights / weights.sum()
 
-    # ---- PHASE 1: Generate shared candidate pool (no archetype constraints) ----
+    # ---- PHASE 1: Generate shared candidate pool ----
     raw_candidates: List[Dict[str, object]] = []
+
+    def _build_candidate(lineup_tuple, lineup_arr, salary_total, pair_count, assignment):
+        """Build candidate dict with all scoring components."""
+        base_proj = float(projected[lineup_arr].sum())
+        _lt = [str(t) for t in teams[lineup_arr]]
+        _tc = Counter(_lt)
+        _pt = max(_tc, key=_tc.get) if _tc else None
+        if _pt and _tc[_pt] >= 2:
+            _si = [lineup_arr[j] for j, t in enumerate(_lt) if t == _pt]
+            stk_mult = float(stack_target_bonus[_si].mean())
+        else:
+            stk_mult = 1.0
+        team_counts_c = Counter(_lt)
+        msd = max(team_counts_c.values()) if team_counts_c else 0
+        corr_base = 1.0 + (0.03 * pair_count)
+        if msd >= 4: corr_base *= 1.05
+        elif msd >= 3: corr_base *= 1.02
+        lev_bonus = 1.0 + (float(np.maximum(leverage[lineup_arr], 0.0).sum()) / 500.0)
+        fl_bonus = 1.0 + (0.25 * float(np.clip(floor_reliability[lineup_arr], 0.0, 1.0).mean()))
+        cr_avg = float(np.mean(ceiling[lineup_arr] / np.clip(projected[lineup_arr], 1e-6, None)))
+        ceil_bonus = 1.0 + (0.15 * (cr_avg - 1.0))
+        a_own = float(proj_own[lineup_arr].mean())
+        l_sals = salaries[lineup_arr]
+        return {
+            "lineup": lineup_tuple,
+            "salary": int(round(salary_total)),
+            "projected": base_proj,
+            "pair_count": int(pair_count),
+            "assignment": assignment,
+            "correlation_base": corr_base,
+            "bringback_penalty": 1.0,
+            "leverage_bonus": lev_bonus,
+            "floor_bonus": fl_bonus,
+            "ceiling_bonus": ceil_bonus,
+            "max_stack_depth": msd,
+            "punt_count": int(np.sum(l_sals < 4000)),
+            "mid_count": int(np.sum((l_sals >= 5500) & (l_sals < 9500))),
+            "stud_count": int(np.sum(l_sals >= 9000)),
+            "hi_mid_count": int(np.sum((l_sals >= 6500) & (l_sals < 9000))),
+            "avg_own": a_own,
+            "has_leverage_play": bool(np.any(leverage_play_mask[lineup_arr])),
+            "has_slate_breaker": bool(np.any(slate_breaker_mask[lineup_arr])),
+            "has_ultra_leverage": bool(np.any(ultra_leverage_mask[lineup_arr])),
+            "surprise_component": float(np.mean(surprise_score_arr[lineup_arr])) if surprise_score_arr is not None else 0.5,
+            "stack_target_mult": stk_mult,
+        }
 
     for _ in range(candidate_count):
         lineup = tuple(sorted(int(i) for i in rng.choice(n_players, size=8, replace=False, p=weights)))
-        
         lineup_arr = np.array(lineup, dtype=int)
         salary_total = float(salaries[lineup_arr].sum())
         if salary_total < min_salary or salary_total > salary_cap:
             continue
         if len(set(game_keys[lineup_arr])) < 2:
             continue
-
         lineup_teams = teams[lineup_arr]
         if max_team > 0:
             lineup_team_counts = Counter(str(v) for v in lineup_teams)
@@ -1983,84 +2092,10 @@ def build_gpp_lineups(
             continue
         if np.any(dnp_hard_filter[lineup_arr]):
             continue
-
-        if not np.any(slate_breaker_mask[lineup_arr]):
-            continue
-
-        if not np.any(ultra_leverage_mask[lineup_arr]):
-            continue
-
         assignment = assigner.assignment(lineup)
         if assignment is None:
             continue
-
-        base_projection = float(projected[lineup_arr].sum())
-
-        # Compute reusable scoring components
-        lineup_team_list = [str(t) for t in teams[lineup_arr]]
-        team_counts_score = Counter(lineup_team_list)
-        max_stack_depth = max(team_counts_score.values()) if team_counts_score else 0
-
-        correlation_base = 1.0 + (0.03 * pair_count)
-        if max_stack_depth >= 4:
-            correlation_base *= 1.05
-        elif max_stack_depth >= 3:
-            correlation_base *= 1.02
-
-        lineup_games = [str(g) for g in game_keys[lineup_arr]]
-        bring_back_count = 0
-        for gi in range(len(lineup_arr)):
-            for gj in range(gi + 1, len(lineup_arr)):
-                if lineup_games[gi] == lineup_games[gj] and lineup_team_list[gi] != lineup_team_list[gj]:
-                    bring_back_count += 1
-        # Bring-back tax removed: no same-game opponent requirement/penalty
-        bringback_penalty = 1.0
-
-        leverage_bonus = 1.0 + (float(np.maximum(leverage[lineup_arr], 0.0).sum()) / 500.0)
-        floor_bonus = 1.0 + (0.25 * float(np.clip(floor_reliability[lineup_arr], 0.0, 1.0).mean()))
-        ceiling_ratio_avg = float(np.mean(ceiling[lineup_arr] / np.clip(projected[lineup_arr], 1e-6, None)))
-        ceiling_bonus = 1.0 + (0.15 * (ceiling_ratio_avg - 1.0))
-        avg_own = float(proj_own[lineup_arr].mean())
-
-        # Punt/mid counts for archetype filtering
-        lineup_sals = salaries[lineup_arr]
-        punt_count = int(np.sum(lineup_sals < 4000))
-        mid_count = int(np.sum((lineup_sals >= 5500) & (lineup_sals < 9500)))
-        stud_count = int(np.sum(lineup_sals >= 9000))
-        hi_mid_count = int(np.sum((lineup_sals >= 6500) & (lineup_sals < 9000)))
-
-        # 1C: Leverage play constraint — lineup must include ≥1 low-own/high-ceiling player
-        has_leverage_play = bool(np.any(leverage_play_mask[lineup_arr]))
-
-        # 2C: Per-player surprise scores → lineup-level surprise component
-        # surprise_score_arr is precomputed per-player (passed in or available in closure)
-        if surprise_score_arr is not None:
-            lineup_surprise = float(np.mean(surprise_score_arr[lineup_arr]))
-        else:
-            lineup_surprise = 0.5  # neutral fallback
-
-        raw_candidates.append({
-            "lineup": lineup,
-            "salary": int(round(salary_total)),
-            "projected": base_projection,
-            "pair_count": int(pair_count),
-            "assignment": assignment,
-            # Scoring components (reusable across archetypes)
-            "correlation_base": correlation_base,
-            "bringback_penalty": bringback_penalty,
-            "leverage_bonus": leverage_bonus,
-            "floor_bonus": floor_bonus,
-            "ceiling_bonus": ceiling_bonus,
-            # Filter properties
-            "max_stack_depth": max_stack_depth,
-            "punt_count": punt_count,
-            "mid_count": mid_count,
-            "stud_count": stud_count,
-            "hi_mid_count": hi_mid_count,
-            "avg_own": avg_own,
-            "has_leverage_play": has_leverage_play,
-            "surprise_component": lineup_surprise,
-        })
+        raw_candidates.append(_build_candidate(lineup, lineup_arr, salary_total, pair_count, assignment))
 
     # Deduplicate
     seen = set()
@@ -2121,6 +2156,14 @@ def build_gpp_lineups(
             surprise_mult = max(0.7, min(1.5, surprise_mult))  # cap swing at ±30%/+50%
             gpp_score = gpp_score * surprise_mult
 
+            # Stack target affinity: boost lineups with top stack targets
+            gpp_score = gpp_score * c.get("stack_target_mult", 1.0)
+
+            # Soft bonuses: use max() to prevent co-fire double-bonus
+            _ultra = 1.08 if c.get("has_ultra_leverage", False) else 1.0
+            _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
+            gpp_score *= max(_ultra, _breaker)  # best of, not compound
+
             arch_pool.append({**c, "gpp_score": float(gpp_score)})
 
         if (not arch_pool) and arch.name == "thick_middle":
@@ -2154,6 +2197,14 @@ def build_gpp_lineups(
                 surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
                 surprise_mult = max(0.7, min(1.5, surprise_mult))
                 gpp_score = gpp_score * surprise_mult
+
+                # Stack target affinity
+                gpp_score = gpp_score * c.get("stack_target_mult", 1.0)
+
+                # Soft bonuses (same as main path)
+                _ultra = 1.08 if c.get("has_ultra_leverage", False) else 1.0
+                _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
+                gpp_score *= max(_ultra, _breaker)
 
                 arch_pool.append({**c, "gpp_score": float(gpp_score)})
 
@@ -2343,6 +2394,16 @@ def main() -> int:
 
     print_slate_summary(df, slate_type)
 
+    # Fix 3: Hard filter — exclude players below --min-player-salary
+    min_player_salary = getattr(args, 'min_player_salary', 3500)
+    if min_player_salary > 0:
+        below_floor = df["Salary"] < min_player_salary
+        n_below = int(below_floor.sum())
+        if n_below > 0:
+            below_names = df.loc[below_floor, "Name"].tolist()
+            print(f"  💸 Salary Floor: excluding {n_below} players below ${min_player_salary:,}: {', '.join(str(n) for n in below_names)}")
+            df = df[~below_floor].reset_index(drop=True)
+
     df, chalk_traps = apply_contextual_chalk_adjustment(df)
     print_chalk_adjustments(chalk_traps, len(df))
 
@@ -2379,6 +2440,19 @@ def main() -> int:
         _proj_own = df["ProjOwn"].to_numpy(dtype=float)
         _projected = df["Projected"].to_numpy(dtype=float)
         _surprise_scores = np.zeros(len(df), dtype=float)
+
+        # Projection/L5 pricing-lag signal: load L5 averages from backtest DB
+        _db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'stats', 'backtest.db')
+        _l5_avgs = compute_l5_averages(list(df["Name"]), _db_path)
+
+        # Phase 3.6b: L5 Minutes — rotation safety gate data
+        _l5_mins = compute_l5_minutes(list(df["Name"]), _db_path)
+        _l5_min_arr = np.array([
+            _l5_mins.get(str(df["Name"].iloc[i]).strip().lower(), 0.0)
+            for i in range(len(df))
+        ], dtype=float)
+        df["L5_Minutes"] = _l5_min_arr
+
         for i in range(len(df)):
             _key = get_archetype_key(
                 float(df["Salary"].iloc[i]),
@@ -2389,28 +2463,26 @@ def main() -> int:
             )
             _s_rate, _s_mag, _ = _surprise_table.get(_key, (0.1, 5.0, 0))
             _uniqueness = max(0.5, 15.0 / max(float(_proj_own[i]), 0.5))
-            _surprise_scores[i] = _s_rate * _s_mag * _uniqueness
+            _raw_surprise = _s_rate * _s_mag * _uniqueness
 
-        # Pricing-lag multiplier from MVP analysis (proj/L5 signal)
-        _l5_mult, _l5_vals = compute_proj_l5_multipliers(
-            names=df["Name"].to_numpy(dtype=str),
-            projected=_projected,
-            db_path=_db_path,
-        )
-        _surprise_scores = _surprise_scores * _l5_mult
+            # Projection/L5 pricing lag multiplier (LineStar lag signal)
+            _player_name_norm = str(df["Name"].iloc[i]).strip().lower()
+            _l5_avg = _l5_avgs.get(_player_name_norm, None)
+            if _l5_avg is not None and _l5_avg > 0.1:
+                _proj_l5_ratio = float(_projected[i]) / _l5_avg
+                if _proj_l5_ratio < 0.70:
+                    pricing_lag_mult = 1.40  # 40% boost — LineStar way behind
+                elif _proj_l5_ratio < 0.85:
+                    pricing_lag_mult = 1.20  # 20% boost — LineStar behind
+                elif _proj_l5_ratio > 1.15:
+                    pricing_lag_mult = 0.85  # 15% reduction — LineStar is ahead
+                else:
+                    pricing_lag_mult = 1.00  # neutral
+            else:
+                pricing_lag_mult = 1.00  # no L5 history — default neutral
 
-        _proj_l5_ratio = np.ones(len(df), dtype=float)
-        _has_l5 = ~np.isnan(_l5_vals)
-        _proj_l5_ratio[_has_l5] = _projected[_has_l5] / np.clip(_l5_vals[_has_l5], 1e-6, None)
-        df["L5AvgFP"] = _l5_vals
-        df["ProjL5Ratio"] = _proj_l5_ratio
-        df["L5Multiplier"] = _l5_mult
-
-        _u40 = int(np.sum(_l5_mult >= 1.39))
-        _u20 = int(np.sum((_l5_mult >= 1.19) & (_l5_mult < 1.39)))
-        _dn = int(np.sum(_l5_mult <= 0.86))
-        if (_u40 + _u20 + _dn) > 0:
-            print(f"  L5 pricing-lag multipliers: +40%={_u40}, +20%={_u20}, -15%={_dn}")
+            # Apply pricing lag multiplier to surprise score
+            _surprise_scores[i] = _raw_surprise * pricing_lag_mult
 
         df["SurpriseScore"] = _surprise_scores
         # Convert raw surprise score into bounded FP-equivalent leverage bonus
@@ -2482,7 +2554,21 @@ def main() -> int:
     # Garbage time trap penalty: reduce leverage weight by 50% (1B: conditional, not full suppress).
     # This prevents the Queta problem — player stays available for lineup construction,
     # ceiling access is intact, but leverage bonus is halved.
-    garbage_penalty = np.where(df["GarbageTrap"].to_numpy(), -1.5 * args.gpp_strength, 0.0)
+    # P4: Conditional garbage trap — halved for #1 stack target team in shootout/high games
+    _gt_base = np.where(df["GarbageTrap"].to_numpy(), -1.5 * args.gpp_strength, 0.0)
+    _st = team_dynamics.get('stack_targets', {})
+    if _st:
+        _st_sorted = sorted(_st.items(), key=lambda x: x[1]['stack_score'], reverse=True)
+        _top_t = _st_sorted[0][0] if _st_sorted else None
+        _top_env = _st_sorted[0][1].get('environment', '') if _st_sorted else ''
+        if _top_t and _top_env in ('shootout', 'high'):
+            _on_t = (df["Team"].to_numpy(dtype=str) == _top_t)
+            _gt_mult = np.where(_on_t, 0.5, 1.0)
+            _gt_base = _gt_base * _gt_mult
+            _n = int((_on_t & df["GarbageTrap"].to_numpy()).sum())
+            if _n > 0:
+                print(f"  🎯 Garbage trap softened for {_n} {_top_t} player(s) in {_top_env} game")
+    garbage_penalty = _gt_base
     
     # Game environment ceiling adjustment
     env_adj = df["EnvCeilAdj"].to_numpy(dtype=float) if "EnvCeilAdj" in df.columns else np.zeros(len(df))
@@ -2508,7 +2594,7 @@ def main() -> int:
         + env_adj
         + cascade
         + sieve
-        + df["SurpriseBonus"].to_numpy(dtype=float)
+        + df["SurpriseBonus"]
     )
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
@@ -2555,8 +2641,8 @@ def main() -> int:
         arch_list = [CASH_ARCHETYPE] * args.num_lineups
         print(f"\n  Mode: CASH — building {args.num_lineups} floor-first lineups")
     elif args.strategy == "single":
-        # v1 behavior: all lineups use THICK_MIDDLE (single-pool scoring), diversity from overlap filter
-        v1_arch = GPP_ARCHETYPES[0]  # THICK_MIDDLE = primary archetype
+        # v1 behavior: all lineups use BARBELL (v1-exact), diversity from overlap filter
+        v1_arch = BARBELL_ARCHETYPE
         arch_list = [v1_arch] * args.num_lineups
         print(f"\n  Mode: GPP | Strategy: SINGLE — {args.num_lineups} lineups, v1-style (best from one pool)")
     else:
@@ -2566,6 +2652,24 @@ def main() -> int:
             arch_list.append(GPP_ARCHETYPES[i % len(GPP_ARCHETYPES)])
         arch_names = [a.label for a in arch_list]
         print(f"\n  Mode: GPP | Strategy: MULTI — archetypes: {', '.join(arch_names)}")
+
+    # Stack target affinity: boost players on top-2 stack target teams
+    # This ensures the lineup builder actually BUILDS stacks from the teams
+    # that the game environment analysis identified as best
+    stacks = team_dynamics.get('stack_targets', {})
+    if stacks:
+        sorted_targets = sorted(stacks.items(), key=lambda x: x[1]['stack_score'], reverse=True)
+        top_teams = [t for t, _ in sorted_targets[:2]]
+        stack_bonus = np.ones(len(df), dtype=float)
+        for i, team in enumerate(df["Team"]):
+            if str(team) == top_teams[0]:
+                stack_bonus[i] = 1.12  # +12% for #1 stack target
+            elif len(top_teams) > 1 and str(team) == top_teams[1]:
+                stack_bonus[i] = 1.06  # +6% for #2 stack target
+        df["StackTargetBonus"] = stack_bonus
+        print(f"  Stack target affinity: {top_teams[0]} +12%, {top_teams[1] if len(top_teams) > 1 else 'N/A'} +6%")
+    else:
+        df["StackTargetBonus"] = np.ones(len(df), dtype=float)
 
     # Build all lineups from a shared candidate pool
     # Each archetype scores/filters the same pool differently
