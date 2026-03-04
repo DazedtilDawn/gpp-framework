@@ -119,7 +119,8 @@ SLOT_ELIGIBLE = {
     "UTIL": {"PG", "SG", "SF", "PF", "C"},
 }
 
-GAME_RE = re.compile(r"([A-Z]{2,3})@([A-Z]{2,3})")
+# Accept both "OKC@NYK" and "OKC @ NYK" formats.
+GAME_RE = re.compile(r"([A-Z]{2,3})\s*@\s*([A-Z]{2,3})")
 SPREAD_RE = re.compile(r"([+-]\d+(?:\.\d+)?)")
 
 
