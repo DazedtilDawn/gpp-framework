@@ -859,12 +859,18 @@ def compute_injury_cascade(
                 if normalize_name(str(star)).lower() not in slate_names:
                     auto_detected.append(str(star))
 
-        all_injured = set(str(x) for x in injured_players) | set(auto_detected)
-        
+        # De-duplicate injured names case-insensitively
+        all_injured_map = {}
+        for _n in list(injured_players) + list(auto_detected):
+            key = normalize_name(str(_n)).lower()
+            if key and key not in all_injured_map:
+                all_injured_map[key] = str(_n)
+        all_injured = list(all_injured_map.values())
+
         if not all_injured:
             db.close()
             return bonus, details
-        
+
         # Look up cascade effects for each injured player
         for injured in all_injured:
             cascade_rows = db.execute("""
@@ -2508,6 +2514,10 @@ def main() -> int:
     rng = np.random.default_rng(42)
 
     # Resolve DB path once for this run (prevents /tmp path drift)
+    if getattr(args, "db_path", ""):
+        explicit = Path(str(args.db_path)).expanduser()
+        if not explicit.exists():
+            raise RuntimeError(f"Explicit --db-path does not exist: {explicit}")
     resolved_db_path = resolve_backtest_db_path(args.csv_path, getattr(args, "db_path", ""))
     os.environ[BACKTEST_DB_ENV] = str(resolved_db_path)
     is_backtest_replay = "backtest" in str(args.csv_path).lower()
