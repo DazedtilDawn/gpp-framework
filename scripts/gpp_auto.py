@@ -16,7 +16,7 @@ import sys
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, date
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -1906,6 +1906,66 @@ def compute_l5_minutes(players: list, db_path: str) -> dict:
 
     return result
 
+def compute_days_since_last_game(players: list, db_path: str, reference_date: Optional[date] = None) -> dict:
+    """Compute days since last recorded non-zero fantasy game.
+
+    Uses pac_data first (game_date + actual_fp), then backtest.period_date fallback.
+    Returns dict mapping normalized player name -> integer days.
+    """
+    import sqlite3
+    from pathlib import Path
+
+    result = {}
+    db = Path(db_path)
+    if not db.exists():
+        return result
+
+    if reference_date is None:
+        reference_date = date.today()
+
+    try:
+        conn = sqlite3.connect(str(db))
+        for player in players:
+            name = player.get("name", player) if isinstance(player, dict) else str(player)
+            name_norm = name.strip().lower()
+
+            last_date = None
+            row = conn.execute("""
+                SELECT game_date FROM pac_data
+                WHERE LOWER(TRIM(player_name)) = ?
+                  AND actual_fp IS NOT NULL AND actual_fp > 0
+                  AND game_date IS NOT NULL
+                ORDER BY game_date DESC
+                LIMIT 1
+            """, (name_norm,)).fetchone()
+            if row and row[0]:
+                last_date = str(row[0])
+            else:
+                row2 = conn.execute("""
+                    SELECT period_date FROM backtest
+                    WHERE LOWER(TRIM(name)) = ?
+                      AND actual_fp IS NOT NULL AND actual_fp > 0
+                      AND period_date IS NOT NULL
+                    ORDER BY period_date DESC
+                    LIMIT 1
+                """, (name_norm,)).fetchone()
+                if row2 and row2[0]:
+                    last_date = str(row2[0])
+
+            if not last_date:
+                continue
+            try:
+                dt = datetime.fromisoformat(last_date.replace('Z','')).date()
+                result[name_norm] = int((reference_date - dt).days)
+            except Exception:
+                continue
+        conn.close()
+    except Exception:
+        pass
+
+    return result
+
+
 def compute_empirical_ceiling(projected: float, ceiling: float, salary: float,
                                cascade_active: bool, hotcold_pct: float,
                                surprise_table: Dict[tuple, Tuple[float, float, int]]) -> float:
@@ -1993,6 +2053,24 @@ def build_gpp_lineups(
     else:
         rotation_risk = np.zeros(n_players, dtype=bool)
 
+    # Recency gate: players who haven't logged FP recently are high zero-risk.
+    recency_hard = np.zeros(n_players, dtype=bool)
+    recency_soft = np.zeros(n_players, dtype=bool)
+    if 'DaysSinceLastGame' in df.columns:
+        dslg = df['DaysSinceLastGame'].to_numpy(dtype=float)
+        valid = ~np.isnan(dslg)
+        recency_hard = valid & (dslg > 14.0)
+        recency_soft = valid & (dslg > 7.0) & (dslg <= 14.0)
+        hard_n = int(recency_hard.sum())
+        soft_n = int(recency_soft.sum())
+        if hard_n > 0:
+            hard_names = [str(names[i]) for i in range(n_players) if recency_hard[i]]
+            print(f"  ⛔ Recency Gate: excluding {hard_n} stale players (>14 days since last game): {', '.join(hard_names)}")
+        if soft_n > 0:
+            soft_names = [str(names[i]) for i in range(n_players) if recency_soft[i]]
+            print(f"  ⚠️  Recency Risk: downweighting {soft_n} players (7–14 days): {', '.join(soft_names)}")
+        dnp_mask = dnp_mask | recency_hard
+
     # 1C: Low-own + ceiling leverage mask (at least 1 per lineup)
     leverage_play_mask = (proj_own < 5.0) & (ceiling > 35.0)
     n_leverage_plays = int(leverage_play_mask.sum())
@@ -2013,6 +2091,8 @@ def build_gpp_lineups(
     # Rotation risk: soft penalty for players with L5 avg 8–14 minutes (0.7x weight)
     if 'rotation_risk' in dir():
         weights[rotation_risk] *= 0.7
+    if 'recency_soft' in dir():
+        weights[recency_soft] *= 0.5
     # Salary floor soft penalty: players under $3,500 get 0.5x sampling weight
     cheap_punt_mask = salaries < 3500.0
     weights[cheap_punt_mask] *= 0.5
@@ -2470,6 +2550,17 @@ def main() -> int:
             for i in range(len(df))
         ], dtype=float)
         df["L5_Minutes"] = _l5_min_arr
+
+        # Recency gate source metric (live slates only; skip historical backtest replay)
+        if 'backtest' not in str(args.csv_path).lower():
+            _days_since = compute_days_since_last_game(list(df["Name"]), _db_path)
+            _days_since_arr = np.array([
+                _days_since.get(str(df["Name"].iloc[i]).strip().lower(), np.nan)
+                for i in range(len(df))
+            ], dtype=float)
+            df["DaysSinceLastGame"] = _days_since_arr
+        else:
+            df["DaysSinceLastGame"] = np.full(len(df), np.nan, dtype=float)
 
         for i in range(len(df)):
             _key = get_archetype_key(
