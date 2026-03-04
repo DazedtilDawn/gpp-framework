@@ -370,6 +370,12 @@ def load_and_validate(csv_path: str) -> pd.DataFrame:
     df["AwayTeam"] = away_teams
     df["HomeTeam"] = home_teams
     df["Opponent"] = opponents
+    # Fix 2.3: Game format validation — warn if opponents not parsed
+    _unk_count = int((df["Opponent"] == "UNK").sum())
+    if _unk_count > len(df) * 0.1:
+        print(f"  \U0001F6A8 WARNING: {_unk_count}/{len(df)} players have Opponent=UNK.")
+        print(f"     Game column format may not match regex. Check CSV Game field.")
+        print(f"     Expected: OKC@NYK or OKC @ NYK. Game-dependent signals will be degraded.")
     df["Spread"] = spreads
 
     return df
@@ -489,6 +495,8 @@ def _ratio_bucket(ratio: float) -> str:
     return "r4"
 
 
+# DEPRECATED (Fix 2.5): This function is dead code — replaced by build_surprise_table() + compute_empirical_ceiling().
+# Kept for reference only. Do not call.
 def compute_surprise_edge(df: pd.DataFrame, gpp_strength: float = 0.3) -> Tuple[np.ndarray, np.ndarray, Dict[str, Dict[str, float]]]:
     """Estimate surprise edge from historical backtest outcomes.
 
@@ -766,6 +774,8 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
     return bonus, details
 
 
+# DEPRECATED (Fix 2.5): This function is a stub that always returns zeros. Never called.
+# Kept for reference only. Do not call.
 def compute_spread_adjustment(salaries: np.ndarray, teams: np.ndarray,
                                game_infos: np.ndarray,
                                gpp_strength: float = 0.3) -> np.ndarray:
@@ -2153,19 +2163,29 @@ def build_gpp_lineups(
 
     hot_boost = np.ones(n_players, dtype=float)
     hot_boost[hotcold_flag == "hot"] = 1.15
-    cold_bounce = (hotcold_flag == "cold") & (ceiling_ratio > 1.25)
+    # Fix 2.2: Gate cold-bounce — dont boost players with HotCold_Pct < -20 (likely injured)
+    cold_bounce = (hotcold_flag == "cold") & (ceiling_ratio > 1.25) & (hotcold_pct_arr > -20.0)
     hot_boost[cold_bounce] = 1.05
 
+    # Fix 2.2: Q-Status downweight — questionable players get 0.5x sampling weight
+    if "Status" in df.columns:
+        q_status = df["Status"].to_numpy(dtype=str)
+        q_mask = np.isin(q_status, ["Q", "GTD", "QUESTIONABLE"])
+        q_count = int(q_mask.sum())
+        if q_count > 0:
+            hot_boost[q_mask] *= 0.5
+            q_names = [str(names[i]) for i in range(n_players) if q_mask[i]]
+            print(f"  ⚠️  Q-Status: downweighting {q_count} questionable players: {', '.join(q_names)}")
     leverage_component = np.clip(1.0 + (leverage / 100.0), 0.05, None)
     optimal_component = np.clip(optimal_pct / 100.0, 0.0, None)
     floor_mult = np.clip(1.0 + (0.35 * floor_reliability), 0.75, 1.35)
 
     weights = optimal_component * leverage_component * hot_boost * floor_mult
     # Rotation risk: soft penalty for players with L5 avg 8–14 minutes (0.7x weight)
-    if 'rotation_risk' in dir():
-        weights[rotation_risk] *= 0.7
-    if 'recency_soft' in dir():
-        weights[recency_soft] *= 0.5
+    # Fix 2.6: Variables always initialized — no guard needed
+    weights[rotation_risk] *= 0.7
+    # Fix 2.6: Variables always initialized — no guard needed
+    weights[recency_soft] *= 0.5
     # Salary floor soft penalty: players under $3,500 get 0.5x sampling weight
     cheap_punt_mask = salaries < 3500.0
     weights[cheap_punt_mask] *= 0.5
@@ -2175,6 +2195,9 @@ def build_gpp_lineups(
         weights = weights * df["StackTargetBonus"].to_numpy(dtype=float)
     # 1A: Zero out DNP candidates entirely from candidate pool
     weights[dnp_mask] = 0.0
+    # Fix 2.1: Zero out sim outcomes for ALL excluded players (unified mask)
+    outcomes[:, dnp_mask] = 0.0
+    optimal_pct[dnp_mask] = 0.0
     if float(weights.sum()) <= 0:
         weights = np.clip(projected, 0.1, None)
         weights[dnp_mask] = 0.0
