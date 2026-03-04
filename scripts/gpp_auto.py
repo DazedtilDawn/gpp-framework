@@ -837,24 +837,29 @@ def compute_injury_cascade(
         # Auto-detect injured players from slate:
         # Players listed with status indicating OUT, or
         # Stars missing from the slate who normally play for teams on slate
-        slate_teams = set(str(t) for t in np.atleast_1d(np.asarray(teams)))
-        slate_names = set(normalize_name(str(n)) for n in np.atleast_1d(np.asarray(names)))
-        
+        slate_teams = set(str(t).upper() for t in np.atleast_1d(np.asarray(teams)))
+        slate_names = set(normalize_name(str(n)).lower() for n in np.atleast_1d(np.asarray(names)))
+
         if injured_players is None:
             injured_players = []
-        
+
         # Also check: stars in cascade table whose team is on slate but they aren't
-        star_rows = db.execute("""
-            SELECT DISTINCT star, team FROM injury_cascade
-            WHERE team IN ({})
-        """.format(','.join(f"'{t}'" for t in slate_teams))).fetchall()
-        
         auto_detected = []
-        for star, team in star_rows:
-            if normalize_name(star) not in slate_names:
-                auto_detected.append(star)
-        
-        all_injured = set(injured_players) | set(auto_detected)
+        if slate_teams:
+            placeholders = ",".join(["?"] * len(slate_teams))
+            star_rows = db.execute(
+                f"""
+                SELECT DISTINCT star, team FROM injury_cascade
+                WHERE UPPER(team) IN ({placeholders})
+                """,
+                tuple(slate_teams),
+            ).fetchall()
+
+            for star, team in star_rows:
+                if normalize_name(str(star)).lower() not in slate_names:
+                    auto_detected.append(str(star))
+
+        all_injured = set(str(x) for x in injured_players) | set(auto_detected)
         
         if not all_injured:
             db.close()
@@ -866,15 +871,15 @@ def compute_injury_cascade(
                 SELECT teammate, team, boost, avg_with_star, avg_without_star, 
                        absence_games
                 FROM injury_cascade
-                WHERE star = ? AND absence_games >= 3
+                WHERE LOWER(star) = LOWER(?) AND absence_games >= 3
                 ORDER BY boost DESC
-            """, (injured,)).fetchall()
+            """, (str(injured),)).fetchall()
             
             for teammate, team, boost, avg_with, avg_without, games in cascade_rows:
                 # Find this teammate on the slate
                 names_arr = np.atleast_1d(np.asarray(names))
                 for i in range(n):
-                    if normalize_name(str(names_arr[i])) == normalize_name(teammate):
+                    if normalize_name(str(names_arr[i])).lower() == normalize_name(str(teammate)).lower():
                         # Scale boost by confidence (more games = more confidence)
                         confidence = min(games / 10.0, 1.0)  # caps at 10 games
                         scaled_boost = boost * confidence * gpp_strength * 0.5
@@ -2088,13 +2093,13 @@ def build_gpp_lineups(
     dnp_hard_filter = (
         (hotcold_flag == "cold")
         & (df["HotCold_Pct"].to_numpy(dtype=float) <= -40.0)
-        & (salaries < 4000.0)
     )
 
     # 1A: DNP Filter — hard exclude cold+cheap players (DNP/injury risk)
     # HotCold_Pct <= -40 AND salary <= $4000 → historically score 0.0 FP
     hotcold_pct_arr = df["HotCold_Pct"].to_numpy(dtype=float)
-    dnp_mask = (hotcold_pct_arr <= -40.0) & (salaries <= 4000.0)
+    # Fix 1.3: Removed salary gate — OUT players at any salary should be excluded
+    dnp_mask = (hotcold_pct_arr <= -40.0)
     dnp_count = int(dnp_mask.sum())
     if dnp_count > 0:
         dnp_names = [str(names[i]) for i in range(n_players) if dnp_mask[i]]
@@ -2502,6 +2507,35 @@ def main() -> int:
     start = time.perf_counter()
     rng = np.random.default_rng(42)
 
+    # Resolve DB path once for this run (prevents /tmp path drift)
+    resolved_db_path = resolve_backtest_db_path(args.csv_path, getattr(args, "db_path", ""))
+    os.environ[BACKTEST_DB_ENV] = str(resolved_db_path)
+    is_backtest_replay = "backtest" in str(args.csv_path).lower()
+
+    if resolved_db_path.exists():
+        print(f"Backtest DB: {resolved_db_path}")
+        try:
+            import sqlite3
+            con = sqlite3.connect(str(resolved_db_path), timeout=10)
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            need = {"backtest", "pac_data"}
+            missing = sorted(list(need - tables))
+            bcount = con.execute("SELECT COUNT(*) FROM backtest").fetchone()[0] if "backtest" in tables else 0
+            pcount = con.execute("SELECT COUNT(*) FROM pac_data").fetchone()[0] if "pac_data" in tables else 0
+            con.close()
+            print(f"DB health: backtest={bcount:,}, pac_data={pcount:,}, injury_cascade={'yes' if 'injury_cascade' in tables else 'no'}")
+            if missing and not is_backtest_replay:
+                raise RuntimeError(f"Missing required DB tables for live run: {', '.join(missing)}")
+        except Exception as e:
+            if not is_backtest_replay:
+                raise RuntimeError(f"Live run blocked: DB health check failed ({e})")
+            print(f"⚠️  DB health warning (backtest replay mode): {e}")
+    else:
+        msg = f"Backtest DB not found at {resolved_db_path}"
+        if not is_backtest_replay:
+            raise RuntimeError(f"Live run blocked: {msg}")
+        print(f"⚠️  {msg} — DB-driven signals will be degraded in replay")
+
     # Phase 0: Roster refresh + Slate coverage validation
     print("\n=== PHASE 0: Pre-Flight Checks ===")
     
@@ -2703,7 +2737,6 @@ def main() -> int:
     dnp_hard_filter = (
         (df["HotCold_Flag"].to_numpy(dtype=str) == "cold")
         & (df["HotCold_Pct"].to_numpy(dtype=float) <= -40.0)
-        & (df["Salary"].to_numpy(dtype=float) < 4000.0)
     )
     # Data-driven ownership leverage from backtest analysis (34K player-games)
     own_leverage = compute_ownership_leverage(
