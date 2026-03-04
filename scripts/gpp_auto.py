@@ -151,6 +151,8 @@ def parse_args() -> argparse.Namespace:
                         help="single = v1-style (best N from one pool), multi = archetype diversity")
     parser.add_argument("--min-player-salary", type=int, default=3500,
                         help="Minimum individual player salary (default: $3,500)")
+    parser.add_argument("--exclude-players", type=str, default="",
+                        help="Comma-separated player names to hard-exclude before optimization")
     return parser.parse_args()
 
 
@@ -2383,6 +2385,22 @@ def main() -> int:
         print(f"  ⚠️  Slate validator error: {e} — continuing without validation")
 
     df = load_and_validate(args.csv_path)
+
+    # Optional hard exclusions (late news / coaching decisions / manual fades)
+    if getattr(args, "exclude_players", ""):
+        raw_excludes = [x.strip() for x in str(args.exclude_players).split(",") if x.strip()]
+        if raw_excludes:
+            exclude_norm = {normalize_name(x).strip().lower() for x in raw_excludes}
+            name_norm = df["Name"].astype(str).map(lambda x: normalize_name(x).strip().lower())
+            mask_ex = name_norm.isin(exclude_norm)
+            n_ex = int(mask_ex.sum())
+            if n_ex > 0:
+                ex_names = df.loc[mask_ex, "Name"].astype(str).tolist()
+                print(f"  🚫 Manual Exclusions: removing {n_ex} players: {', '.join(ex_names)}")
+                df = df.loc[~mask_ex].reset_index(drop=True)
+            else:
+                print("  ℹ️  Manual Exclusions: no matching names found in slate")
+
     slate_type = detect_slate_type(int(df["GameKey"].nunique()))
     game_count = int(df["GameKey"].nunique())
     max_team = int(args.max_team)
