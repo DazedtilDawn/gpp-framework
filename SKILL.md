@@ -86,13 +86,30 @@ Cross-reference engine output with Edge research:
 - Ownership leverage opportunities
 
 ### Step 6: Final Lineup Presentation
-Present to Andy with:
-- Player name, position, salary, team
-- V3 voice breakdown (M/H/B/R → composite)
-- WHY selected (narrative reason)
-- Stack structure and thesis
-- Risk factors and fallback options
+**ALWAYS present lineups in DraftKings slot order so Andy can enter them directly:**
 
+```
+Slot | Player                  | Team | Pos   | Salary  | FPPG | Why
+─────┼─────────────────────────┼──────┼───────┼─────────┼──────┼─────────
+ PG  | [player]                | XXX  | PG    | $X,XXX  | XX.X | [reason]
+ SG  | [player]                | XXX  | SG/SF | $X,XXX  | XX.X | [reason]
+ SF  | [player]                | XXX  | SF    | $X,XXX  | XX.X | [reason]
+ PF  | [player]                | XXX  | PF    | $X,XXX  | XX.X | [reason]
+  C  | [player]                | XXX  | C     | $X,XXX  | XX.X | [reason]
+  G  | [player]                | XXX  | PG/SG | $X,XXX  | XX.X | [reason]
+  F  | [player]                | XXX  | SF/PF | $X,XXX  | XX.X | [reason]
+UTIL | [player]                | XXX  | any   | $X,XXX  | XX.X | [reason]
+```
+
+**Rules:**
+- Slot order is ALWAYS: PG → SG → SF → PF → C → G → F → UTIL
+- Each player must be eligible for their assigned slot (check DK position tags)
+- G slot accepts PG or SG-eligible; F slot accepts SF or PF-eligible; UTIL accepts any
+- Show salary total and stack breakdown below the table
+- Include V3 voice highlights for key players (composite scores, crescendo flags)
+- Include a one-line thesis for the lineup and why each player was selected
+- This format maps 1:1 to the DraftKings entry screen for fast copy-in
+- Risk factors and fallback options included after lineup table
 ### Step 7: Pre-Lock Check (T-30 and T-10)
 ```bash
 python3 ~/gpp_framework/scripts/prelock_check.py --draftgroup {ID}
