@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import os
 import unicodedata
+from fabric_integration import (compute_game_script_multipliers, simulate_field_from_df,
+                                 print_fabric_analysis, game_script_probabilities)
 import json
 import re
 import sys
@@ -219,6 +221,8 @@ def parse_args() -> argparse.Namespace:
                         help="Enable v3 lane/conductor shadow scoring + story cards (non-blocking)")
     parser.add_argument("--v3", action="store_true", default=False,
                         help="Enable V3 Harmony Engine (four-voice multiplicative scoring, replaces v2 additive)")
+    parser.add_argument("--fabric", action="store_true", default=False,
+                        help="Enable Fabric of the Slate: game scripts + field construction analysis")
     return parser.parse_args()
 
 
@@ -3687,6 +3691,101 @@ def main() -> int:
             if v3_conflicts:
                 print(f"  Conductor conflicts logged: {len(v3_conflicts)}")
 
+
+    # ── FABRIC: Game Script Adjustments ──
+    _fabric_game_scripts = {}
+    if getattr(args, "fabric", False):
+        print("\n=== FABRIC: Game Script Analysis ===")
+        import sqlite3 as _fb_sqlite
+        _game_keys_col = "GameKey" if "GameKey" in df.columns else "Game"
+        _game_keys_arr = df[_game_keys_col].to_numpy()
+        _teams_arr = df["Team"].to_numpy()
+        _sals_arr = df["Salary"].to_numpy(dtype=float)
+        _projs_arr = df["Projected"].to_numpy(dtype=float)
+
+        # Pull Vegas lines from game_environment DB
+        _vegas = {}
+        _home_teams = {}
+        _db_path = resolve_backtest_db_path(args.csv_path, getattr(args, "db_path", ""))
+        if _db_path.exists():
+            try:
+                _fdb = _fb_sqlite.connect(str(_db_path), timeout=5)
+                _today_rows = _fdb.execute(
+                    "SELECT game_key, vegas_over_under, vegas_line_home, home_team, away_team "
+                    "FROM game_environment ORDER BY period_id DESC"
+                ).fetchall()
+                for gk, ou, spread, home, away in _today_rows:
+                    if gk not in _vegas and ou and ou > 0:
+                        _vegas[gk] = {"ou": float(ou), "spread": float(spread or 0), "home": home, "away": away}
+                        _home_teams[home] = gk
+                _fdb.close()
+                print(f"  Vegas data: {len(_vegas)} games from DB")
+            except Exception as _e:
+                print(f"  ⚠️  Vegas DB read failed: {_e}")
+
+        # Match games on slate to Vegas data
+        _game_groups = {}
+        for i in range(len(df)):
+            gk_raw = str(_game_keys_arr[i]).strip()
+            team = str(_teams_arr[i])
+            if gk_raw not in _game_groups:
+                _game_groups[gk_raw] = {"indices": [], "teams": set()}
+            _game_groups[gk_raw]["indices"].append(i)
+            _game_groups[gk_raw]["teams"].add(team)
+
+        # Build spread/ou arrays
+        _spread_arr = np.zeros(len(df), dtype=float)
+        _ou_arr = np.full(len(df), 225.0)
+
+        for gk_raw, gg in _game_groups.items():
+            # Try to find Vegas match: "OKC @ NYK" -> "OKC@NYK"
+            gk_clean = gk_raw.replace(" ", "")
+            vegas = _vegas.get(gk_clean, None)
+            if vegas is None:
+                # Try reversed: "NYK@OKC"
+                parts = gk_clean.split("@")
+                if len(parts) == 2:
+                    vegas = _vegas.get(f"{parts[1]}@{parts[0]}", None)
+            if vegas:
+                for idx in gg["indices"]:
+                    _spread_arr[idx] = vegas["spread"]
+                    _ou_arr[idx] = vegas["ou"]
+                    _home_teams[vegas["home"]] = gk_raw
+                scripts = game_script_probabilities(vegas["spread"], vegas["ou"])
+                _fabric_game_scripts[gk_raw] = scripts
+                teams_in = "+".join(sorted(gg["teams"]))
+                print(f"  {gk_raw} ({teams_in}): spread={vegas['spread']:+.1f} O/U={vegas['ou']:.1f}")
+                for s, p in scripts.items():
+                    bar = "\u2588" * int(p * 30)
+                    print(f"    {s:20s}: {p*100:>5.1f}% {bar}")
+            else:
+                print(f"  {gk_raw}: no Vegas data found")
+
+        # Apply game script multipliers
+        gs_mults = compute_game_script_multipliers(
+            names=df["Name"].to_numpy(), teams=_teams_arr, salaries=_sals_arr,
+            game_keys=_game_keys_arr, spreads=_spread_arr, over_unders=_ou_arr,
+            home_teams=_home_teams,
+        )
+        orig_proj = df["Projected"].to_numpy(dtype=float).copy()
+        df["Projected"] = orig_proj * gs_mults
+        df["FabricMult"] = gs_mults
+        deltas = gs_mults - 1.0
+        top_boost = np.argsort(-deltas)[:5]
+        top_cut = np.argsort(deltas)[:5]
+        print(f"\n  Top boosts (bench in blowout-prone games):")
+        for i in top_boost:
+            if deltas[i] > 0.001:
+                nm = str(df.iloc[i]["Name"])
+                pr = float(df.iloc[i]["Projected"])
+                print(f"    \u2b06\ufe0f  {nm:25s} {deltas[i]:>+5.1%} ({orig_proj[i]:.1f} \u2192 {pr:.1f})")
+        print(f"  Top cuts (starters in blowout-prone games):")
+        for i in top_cut:
+            if deltas[i] < -0.001:
+                nm = str(df.iloc[i]["Name"])
+                pr = float(df.iloc[i]["Projected"])
+                print(f"    \u2b07\ufe0f  {nm:25s} {deltas[i]:>+5.1%} ({orig_proj[i]:.1f} \u2192 {pr:.1f})")
+
     # Build all lineups from a shared candidate pool
     # Each archetype scores/filters the same pool differently
     lineups = build_gpp_lineups(
@@ -3704,6 +3803,13 @@ def main() -> int:
         use_v3=getattr(args, "v3", False),
     )
     print_lineups(lineups)
+
+    # ── FABRIC: Field Construction Analysis ──
+    if getattr(args, "fabric", False) and lineups:
+        print("\n  Simulating field constructions...")
+        _field = simulate_field_from_df(df, n_sims=30000, salary_cap=args.salary_cap,
+                                         min_salary=args.min_salary)
+        print_fabric_analysis(lineups, _field, _fabric_game_scripts)
 
     if getattr(args, "v3", False):
         print_v3_story_cards(lineups, df)
