@@ -2731,7 +2731,7 @@ def compute_voice_melody(cascade_bonus: np.ndarray,
         env_mult = np.ones(len(cascade_bonus), dtype=float)
         # Real O/U for players with Vegas data (225 = baseline NBA total)
         env_mult[has_vegas] = np.clip(
-            1.0 + (vegas_ou[has_vegas] - 225) / 200.0, 0.90, 1.10
+            1.0 + (vegas_ou[has_vegas] - 225) / 400.0, 0.95, 1.05
         )
         # Fallback to projection-based estimate for players without Vegas data
         env_mult[~has_vegas] = np.clip(
@@ -2745,7 +2745,7 @@ def compute_voice_melody(cascade_bonus: np.ndarray,
         has_implied = team_implied > 0
         impl_mult = np.ones(len(cascade_bonus), dtype=float)
         impl_mult[has_implied] = np.clip(
-            1.0 + (team_implied[has_implied] - 112) / 200.0, 0.90, 1.10
+            1.0 + (team_implied[has_implied] - 112) / 400.0, 0.95, 1.05
         )
     else:
         impl_mult = np.ones(len(cascade_bonus), dtype=float)
@@ -2786,7 +2786,7 @@ def compute_voice_harmony(floor_reliability: np.ndarray,
         normal = (l5_ratio >= 0.9) & (l5_ratio <= 1.1)
         momentum_mult[hot] = 1.10
         momentum_mult[ice] = 1.05
-        momentum_mult[normal] = 0.95
+        momentum_mult[normal] = 0.98
     else:
         momentum_mult = np.ones(len(floor_reliability), dtype=float)
         l5_ratio = np.ones(len(floor_reliability), dtype=float)
@@ -2796,8 +2796,8 @@ def compute_voice_harmony(floor_reliability: np.ndarray,
         pace_mult = np.ones_like(pace_diff)
         pace_down = pace_diff < -5.0
         pace_up = pace_diff > 5.0
-        pace_mult[pace_down] = 1.05
-        pace_mult[pace_up] = 1.02
+        pace_mult[pace_down] = 1.02
+        pace_mult[pace_up] = 1.01
     else:
         pace_mult = np.ones(len(floor_reliability), dtype=float)
 
