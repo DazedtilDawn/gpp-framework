@@ -217,6 +217,8 @@ def parse_args() -> argparse.Namespace:
                         help="Optional explicit backtest.db path override")
     parser.add_argument("--v3-shadow", action=argparse.BooleanOptionalAction, default=True,
                         help="Enable v3 lane/conductor shadow scoring + story cards (non-blocking)")
+    parser.add_argument("--v3", action="store_true", default=False,
+                        help="Enable V3 Harmony Engine (four-voice multiplicative scoring, replaces v2 additive)")
     return parser.parse_args()
 
 
@@ -2462,6 +2464,135 @@ def _col(df: pd.DataFrame, key: str, default: float = 0.0) -> np.ndarray:
 def _v3_mult(raw: np.ndarray, scale: float = 1.0, lo: float = 0.8, hi: float = 1.2) -> np.ndarray:
     z = np.tanh(np.clip(raw / max(scale, 1e-6), -4.0, 4.0))
     return np.clip(1.0 + (0.2 * z), lo, hi)
+
+
+
+# =============================================================================
+# V3 HARMONY ENGINE — Voice Functions (Phase A Lane Extraction)
+# =============================================================================
+
+def compute_voice_melody(cascade_bonus: np.ndarray,
+                         env_ceil_adj: np.ndarray,
+                         stack_target_bonus: np.ndarray) -> np.ndarray:
+    """Opportunity voice [0.80, 1.20].
+
+    Answers: WHY does this player have upside TONIGHT?
+    Inputs: Injury cascade + Game environment + Stack target affinity.
+    """
+    # Cascade: normalize FP-additive to multiplier (20 FP ≈ full 1.15)
+    cascade_mult = np.clip(1.0 + cascade_bonus / 20.0, 0.90, 1.15)
+    # Environment: normalize env_ceil_adj to multiplier (10 FP ≈ full 1.10)
+    env_mult = np.clip(1.0 + env_ceil_adj / 10.0, 0.90, 1.10)
+    # Stack target: already a multiplier, clip to range
+    stack_mult = np.clip(stack_target_bonus, 0.95, 1.10)
+    raw = cascade_mult * env_mult * stack_mult
+    return np.clip(raw, 0.80, 1.20)
+
+
+def compute_voice_harmony(floor_reliability: np.ndarray,
+                          pac_edge: np.ndarray,
+                          sieve_bonus: np.ndarray) -> np.ndarray:
+    """Confidence voice [0.80, 1.20].
+
+    Answers: Does the DATA confirm this opportunity?
+    floor_reliability is SINGLE-HOMED here — removed from Leverage additive stack
+    and from sampling floor_mult in v3 mode.
+    """
+    # Floor reliability: single-homed (not in Leverage or sampling when v3)
+    floor_mult = np.clip(1.0 + 0.10 * floor_reliability, 0.95, 1.10)
+    # PAC edge: normalize to multiplier (15 FP ≈ full 1.10)
+    pac_mult = np.clip(1.0 + pac_edge / 15.0, 0.90, 1.10)
+    # Defensive sieve: normalize to multiplier (8 FP ≈ full 1.10)
+    sieve_mult = np.clip(1.0 + sieve_bonus / 8.0, 0.95, 1.10)
+    raw = floor_mult * pac_mult * sieve_mult
+    return np.clip(raw, 0.80, 1.20)
+
+
+def compute_voice_bass(dnp_mask: np.ndarray,
+                       rotation_risk: np.ndarray,
+                       recency_soft: np.ndarray,
+                       recency_hard: np.ndarray,
+                       q_mask: Optional[np.ndarray],
+                       garbage_trap: Optional[np.ndarray]) -> np.ndarray:
+    """Risk voice [0.00, 1.00].
+
+    Answers: Is this structurally sound?
+    Can KILL a play (0.0). Never amplifies.
+    """
+    n = len(dnp_mask)
+    bass = np.ones(n, dtype=float)
+    # Hard kills — DNP, recency hard gate
+    bass[dnp_mask] = 0.0
+    bass[recency_hard] = 0.0
+    # Q-status: 0.5x (significant downweight, not a kill)
+    if q_mask is not None:
+        bass[q_mask] = np.where(bass[q_mask] > 0.0, bass[q_mask] * 0.5, 0.0)
+    # Rotation risk: 0.85x
+    bass[rotation_risk] = np.where(bass[rotation_risk] > 0.0, bass[rotation_risk] * 0.85, 0.0)
+    # Recency soft: 0.7x
+    bass[recency_soft] = np.where(bass[recency_soft] > 0.0, bass[recency_soft] * 0.7, 0.0)
+    # Garbage trap: 0.7x penalty (conditional — full in all Phase A games)
+    if garbage_trap is not None:
+        bass[garbage_trap] = np.where(bass[garbage_trap] > 0.0, bass[garbage_trap] * 0.7, 0.0)
+    return np.clip(bass, 0.0, 1.0)
+
+
+def compute_voice_rhythm(own_leverage: np.ndarray,
+                         salaries: np.ndarray,
+                         projected: np.ndarray,
+                         surprise_bonus: np.ndarray,
+                         gpp_strength: float) -> np.ndarray:
+    """Leverage voice [0.50, 2.00].
+
+    Answers: Does the field misprice this outcome?
+    SurpriseBonus is SINGLE-HOMED here — removed from Leverage additive stack
+    and from surprise_mult in scoring in v3 mode.
+    """
+    # Ownership leverage: normalize to multiplier (8 FP ≈ full 1.40)
+    own_mult = np.clip(1.0 + own_leverage / 8.0, 0.70, 1.40)
+    # Salary efficiency: FP per $1K
+    eff = projected / np.clip(salaries / 1000.0, 1.0, None)
+    eff_mult = np.clip(1.0 + (eff - 4.5) / 20.0, 0.90, 1.10)
+    # Surprise: single-homed (not in Leverage additive stack when v3)
+    surprise_mult = np.clip(1.0 + surprise_bonus / 3.0, 0.90, 1.15)
+    raw = own_mult * eff_mult * surprise_mult
+    return np.clip(raw, 0.50, 2.00)
+
+
+def conduct_voices(melody: np.ndarray,
+                   harmony: np.ndarray,
+                   bass: np.ndarray,
+                   rhythm: np.ndarray,
+                   has_cascade: np.ndarray,
+                   proj_own: np.ndarray) -> np.ndarray:
+    """Conductor: resolve conflicts between voices, return composite multiplier.
+
+    Rule 1: Bass=0 kills via multiplication (no override needed).
+    Rule 2: Strong melody + chalk penalty → soften rhythm penalty (floor 0.90).
+    Rule 3: Melody/Harmony dissonance → dampen both toward neutral.
+    Rule 4: Cascade without momentum confirmation → reserved for Phase B (L5).
+    """
+    # Work on copies to avoid mutating inputs
+    melody_adj = melody.copy()
+    harmony_adj = harmony.copy()
+    rhythm_adj = rhythm.copy()
+
+    # Rule 2: Strong melody + chalk penalty → soften rhythm downside
+    strong_melody = melody > 1.10
+    chalk_penalized = rhythm < 0.95
+    soften = strong_melody & chalk_penalized
+    rhythm_adj[soften] = np.maximum(rhythm[soften], 0.90)
+
+    # Rule 3: Melody/Harmony dissonance → dampen both toward 1.0
+    dissonance = (
+        ((melody > 1.10) & (harmony < 0.90)) |
+        ((melody < 0.90) & (harmony > 1.10))
+    )
+    melody_adj[dissonance] = 1.0 + (melody[dissonance] - 1.0) * 0.5
+    harmony_adj[dissonance] = 1.0 + (harmony[dissonance] - 1.0) * 0.5
+
+    composite = melody_adj * harmony_adj * bass * rhythm_adj
+    return composite
 
 
 def compute_v3_voice_shadow(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, object]]]:
