@@ -1979,7 +1979,7 @@ def compute_l5_minutes(players: list, db_path: str) -> dict:
             name_norm = name.strip().lower()
             rows = conn.execute("""
                 SELECT minutes FROM pac_data
-                WHERE LOWER(TRIM(name)) = ?
+                WHERE LOWER(TRIM(player_name)) = ?
                   AND minutes IS NOT NULL
                 ORDER BY period_date DESC
                 LIMIT 5
@@ -2019,7 +2019,7 @@ def compute_days_since_last_game(players: list, db_path: str, reference_date: Op
             last_date = None
             row = conn.execute("""
                 SELECT game_date FROM pac_data
-                WHERE LOWER(TRIM(name)) = ?
+                WHERE LOWER(TRIM(player_name)) = ?
                   AND actual_fp IS NOT NULL AND actual_fp > 0
                   AND game_date IS NOT NULL
                 ORDER BY period_date DESC
