@@ -2053,6 +2053,128 @@ def compute_days_since_last_game(players: list, db_path: str, reference_date: Op
     return result
 
 
+
+
+def load_matchup_signals(players: list, db_path: str, slate_date: str = None) -> dict:
+    """Load L5 FPPG + pace diff from player_matchup table.
+
+    Returns dict of {normalized_name: {l5_fppg, pace_diff_pct}}.
+    Graceful: returns empty dict if DB/table/column missing.
+    """
+    import sqlite3
+    from pathlib import Path
+
+    result = {}
+    db = Path(db_path)
+    if not db.exists():
+        return result
+
+    try:
+        conn = sqlite3.connect(str(db))
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "player_matchup" not in tables:
+            conn.close()
+            return result
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(player_matchup)").fetchall()}
+        has_l5 = "l5_fppg" in cols
+        has_pace = "pace_diff_pct" in cols
+
+        for player in players:
+            name = player.get("name", player) if isinstance(player, dict) else str(player)
+            name_norm = name.strip().lower()
+            if slate_date:
+                rows = conn.execute(
+                    "SELECT l5_fppg, pace_diff_pct FROM player_matchup "
+                    "WHERE LOWER(TRIM(player_name)) = ? AND game_date <= ? "
+                    "ORDER BY game_date DESC LIMIT 1",
+                    (name_norm, slate_date),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT l5_fppg, pace_diff_pct FROM player_matchup "
+                    "WHERE LOWER(TRIM(player_name)) = ? "
+                    "ORDER BY game_date DESC LIMIT 1",
+                    (name_norm,),
+                ).fetchall()
+            if rows:
+                row = rows[0]
+                entry: dict = {}
+                if has_l5:
+                    entry["l5_fppg"] = float(row[0]) if row[0] is not None else None
+                if has_pace:
+                    entry["pace_diff_pct"] = float(row[1]) if row[1] is not None else None
+                result[name_norm] = entry
+        conn.close()
+    except Exception:
+        pass
+
+    return result
+
+
+def load_vegas_environment(db_path: str, slate_date: str = None) -> dict:
+    """Load Vegas O/U + implied totals from game_environment table.
+
+    Returns dict of {game_key: {ou, home_implied, away_implied}}.
+    Graceful: returns empty dict if DB/table/column missing.
+    """
+    import sqlite3
+    from pathlib import Path
+
+    result = {}
+    db = Path(db_path)
+    if not db.exists():
+        return result
+
+    try:
+        conn = sqlite3.connect(str(db))
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "game_environment" not in tables:
+            conn.close()
+            return result
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(game_environment)").fetchall()}
+        ou_col = ("vegas_over_under" if "vegas_over_under" in cols
+                  else ("over_under" if "over_under" in cols else None))
+        home_col = "home_implied_total" if "home_implied_total" in cols else None
+        away_col = "away_implied_total" if "away_implied_total" in cols else None
+        key_col = "game_key" if "game_key" in cols else None
+        if ou_col is None:
+            conn.close()
+            return result
+
+        select_parts = [key_col if key_col else "home_team || '@' || away_team",
+                        ou_col,
+                        home_col if home_col else "NULL",
+                        away_col if away_col else "NULL"]
+
+        if slate_date and "game_date" in cols:
+            rows = conn.execute(
+                f"SELECT {', '.join(select_parts)} FROM game_environment "
+                f"WHERE game_date = ?",
+                (slate_date,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT {', '.join(select_parts)} FROM game_environment",
+            ).fetchall()
+
+        for row in rows:
+            gk = str(row[0]) if row[0] else ""
+            ou = float(row[1]) if row[1] is not None else 0.0
+            home_impl = float(row[2]) if row[2] is not None else 0.0
+            away_impl = float(row[3]) if row[3] is not None else 0.0
+            if gk:
+                result[gk.upper()] = {
+                    "ou": ou, "home_implied": home_impl, "away_implied": away_impl
+                }
+        conn.close()
+    except Exception:
+        pass
+
+    return result
+
+
 def compute_empirical_ceiling(projected: float, ceiling: float, salary: float,
                                cascade_active: bool, hotcold_pct: float,
                                surprise_table: Dict[tuple, Tuple[float, float, int]]) -> float:
@@ -2466,22 +2588,21 @@ def build_gpp_lineups(
 def print_v3_story_cards(lineups: Sequence[Dict[str, object]], df: pd.DataFrame) -> None:
     """Print V3 Harmony Engine Story Cards for each lineup.
 
-    Each player gets: icon + name (team) M=x.xx H=x.xx B=x.xx R=x.xx → composite
-    Classification: 🎵 CRESCENDO (all voices >1.05), ⚠️ DISSONANCE (melody/harmony conflict), 🎶 normal
+    Each player gets: icon + name (team) M=x.xx H=x.xx B=x.xx R=x.xx -> composite
+    Classification: CRESCENDO (all voices >1.05), DISSONANCE (melody/harmony conflict), normal
     Lineup narrative: stack structure + top crescendo plays.
     """
     if not lineups:
         return
 
-    # Build name→row index lookup
+    # Build name->row index lookup
     name_to_idx: Dict[str, int] = {}
     for i, row_name in enumerate(df["Name"].astype(str).tolist()):
         name_to_idx[row_name] = i
 
     has_voices = all(c in df.columns for c in ["V3_Melody", "V3_Harmony", "V3_Bass", "V3_Rhythm", "V3_Composite"])
     if not has_voices:
-        print("
-  (V3 Story Cards: voice columns missing — skipped)")
+        print("\n  (V3 Story Cards: voice columns missing -- skipped)")
         return
 
     v3_melody = df["V3_Melody"].to_numpy(dtype=float)
@@ -2491,18 +2612,16 @@ def print_v3_story_cards(lineups: Sequence[Dict[str, object]], df: pd.DataFrame)
     v3_composite = df["V3_Composite"].to_numpy(dtype=float)
     teams_arr = df["Team"].astype(str).to_numpy()
 
-    print("
-" + "=" * 60)
-    print("📜 V3 HARMONY ENGINE — STORY CARDS")
+    print("\n" + "=" * 60)
+    print("STORY CARDS - V3 HARMONY ENGINE")
     print("=" * 60)
 
     for li, lineup in enumerate(lineups, start=1):
         players = [str(p) for p in lineup.get("players", [])]
         arch_label = lineup.get("archetype", "")
         arch_str = f" [{arch_label}]" if arch_label else ""
-        print(f"
-🎼 LINEUP #{li}{arch_str}")
-        print(f"   {'Player':<24} {'Team':>4}  {'M':>5} {'H':>5} {'B':>5} {'R':>5}  {'→':>1}  {'Comp':>5}  {'Class'}")
+        print(f"\n  LINEUP #{li}{arch_str}")
+        print(f"   {'Player':<24} {'Team':>4}  {'M':>5} {'H':>5} {'B':>5} {'R':>5}  {'Comp':>5}  Class")
         print(f"   {'-'*70}")
 
         crescendo_plays = []
@@ -2511,7 +2630,7 @@ def print_v3_story_cards(lineups: Sequence[Dict[str, object]], df: pd.DataFrame)
         for pname in players:
             idx = name_to_idx.get(pname)
             if idx is None:
-                print(f"   🎶 {pname:<24} (data unavailable)")
+                print(f"   {pname:<24} (data unavailable)")
                 continue
             m = float(v3_melody[idx])
             h = float(v3_harmony[idx])
@@ -2525,18 +2644,15 @@ def print_v3_story_cards(lineups: Sequence[Dict[str, object]], df: pd.DataFrame)
             crescendo = (m > 1.05) and (h > 1.05) and (r > 1.05)
             dissonance = ((m > 1.10) and (h < 0.90)) or ((m < 0.90) and (h > 1.10))
             if crescendo:
-                icon = "🎵"
-                label = "CRESCENDO"
+                icon = "CRESCENDO"
                 crescendo_plays.append(pname)
             elif dissonance:
-                icon = "⚠️ "
-                label = "DISSONANCE"
+                icon = "DISSONANCE"
             else:
-                icon = "🎶"
-                label = ""
+                icon = ""
 
-            print(f"   {icon} {pname:<22} ({team:>3})  "
-                  f"{m:>5.2f} {h:>5.2f} {b:>5.2f} {r:>5.2f}  →  {comp:>5.2f}x  {label}")
+            print(f"   {pname:<24} ({team:>3})  "
+                  f"{m:>5.2f} {h:>5.2f} {b:>5.2f} {r:>5.2f}  {comp:>5.2f}x  {icon}")
 
         # Lineup narrative
         if team_list:
@@ -2549,17 +2665,14 @@ def print_v3_story_cards(lineups: Sequence[Dict[str, object]], df: pd.DataFrame)
             if secondary:
                 stack_label += f" + {secondary}"
             stack_label += ")"
-            print(f"
-   Narrative: {stack_label}")
+            print(f"   Narrative: {stack_label}")
             if crescendo_plays:
                 print(f"   Top crescendo: {', '.join(crescendo_plays[:3])}")
             print(f"   GPP Score: {lineup.get('gpp_score', 0.0):.2f} | "
                   f"Proj: {lineup.get('projected', 0.0):.1f} | "
                   f"Salary: ${lineup.get('salary', 0):,}")
 
-    print("
-" + "=" * 60)
-
+    print("\n" + "=" * 60)
 
 def print_lineups(lineups: Sequence[Dict[str, object]]) -> None:
     print("\n=== PHASE 9: Recommended Lineups ===")
@@ -2600,30 +2713,62 @@ def _v3_mult(raw: np.ndarray, scale: float = 1.0, lo: float = 0.8, hi: float = 1
 
 def compute_voice_melody(cascade_bonus: np.ndarray,
                          env_ceil_adj: np.ndarray,
-                         stack_target_bonus: np.ndarray) -> np.ndarray:
+                         stack_target_bonus: np.ndarray,
+                         vegas_ou: np.ndarray = None,
+                         team_implied: np.ndarray = None) -> np.ndarray:
     """Opportunity voice [0.80, 1.20].
 
     Answers: WHY does this player have upside TONIGHT?
     Inputs: Injury cascade + Game environment + Stack target affinity.
+    Phase B: upgrades env_mult with real Vegas O/U + team implied totals.
     """
     # Cascade: normalize FP-additive to multiplier (20 FP ≈ full 1.15)
     cascade_mult = np.clip(1.0 + cascade_bonus / 20.0, 0.90, 1.15)
-    # Environment: normalize env_ceil_adj to multiplier (10 FP ≈ full 1.10)
-    env_mult = np.clip(1.0 + env_ceil_adj / 10.0, 0.90, 1.10)
+
+    # Phase B Signal 2: Vegas O/U replaces projection-based env estimate
+    if vegas_ou is not None:
+        has_vegas = vegas_ou > 0
+        env_mult = np.ones(len(cascade_bonus), dtype=float)
+        # Real O/U for players with Vegas data (225 = baseline NBA total)
+        env_mult[has_vegas] = np.clip(
+            1.0 + (vegas_ou[has_vegas] - 225) / 200.0, 0.90, 1.10
+        )
+        # Fallback to projection-based estimate for players without Vegas data
+        env_mult[~has_vegas] = np.clip(
+            1.0 + env_ceil_adj[~has_vegas] / 10.0, 0.90, 1.10
+        )
+    else:
+        env_mult = np.clip(1.0 + env_ceil_adj / 10.0, 0.90, 1.10)
+
+    # Team implied total: team-level scoring environment (112 = baseline half-total)
+    if team_implied is not None:
+        has_implied = team_implied > 0
+        impl_mult = np.ones(len(cascade_bonus), dtype=float)
+        impl_mult[has_implied] = np.clip(
+            1.0 + (team_implied[has_implied] - 112) / 200.0, 0.90, 1.10
+        )
+    else:
+        impl_mult = np.ones(len(cascade_bonus), dtype=float)
+
     # Stack target: already a multiplier, clip to range
     stack_mult = np.clip(stack_target_bonus, 0.95, 1.10)
-    raw = cascade_mult * env_mult * stack_mult
+    raw = cascade_mult * env_mult * impl_mult * stack_mult
     return np.clip(raw, 0.80, 1.20)
 
 
 def compute_voice_harmony(floor_reliability: np.ndarray,
                           pac_edge: np.ndarray,
-                          sieve_bonus: np.ndarray) -> np.ndarray:
+                          sieve_bonus: np.ndarray,
+                          l5_fppg: np.ndarray = None,
+                          projected: np.ndarray = None,
+                          pace_diff: np.ndarray = None):
     """Confidence voice [0.80, 1.20].
 
     Answers: Does the DATA confirm this opportunity?
     floor_reliability is SINGLE-HOMED here — removed from Leverage additive stack
     and from sampling floor_mult in v3 mode.
+    Phase B: adds L5 momentum + pace differential signals.
+    Returns: (voice_array, l5_ratio_array)
     """
     # Floor reliability: single-homed (not in Leverage or sampling when v3)
     floor_mult = np.clip(1.0 + 0.10 * floor_reliability, 0.95, 1.10)
@@ -2631,8 +2776,33 @@ def compute_voice_harmony(floor_reliability: np.ndarray,
     pac_mult = np.clip(1.0 + pac_edge / 15.0, 0.90, 1.10)
     # Defensive sieve: normalize to multiplier (8 FP ≈ full 1.10)
     sieve_mult = np.clip(1.0 + sieve_bonus / 8.0, 0.95, 1.10)
-    raw = floor_mult * pac_mult * sieve_mult
-    return np.clip(raw, 0.80, 1.20)
+
+    # Phase B Signal 1: L5 Momentum -- hot and ice both beat normal
+    if l5_fppg is not None and projected is not None:
+        l5_ratio = l5_fppg / np.clip(projected, 1.0, None)
+        momentum_mult = np.ones_like(l5_ratio)
+        hot = l5_ratio > 1.3
+        ice = l5_ratio < 0.7
+        normal = (l5_ratio >= 0.9) & (l5_ratio <= 1.1)
+        momentum_mult[hot] = 1.10
+        momentum_mult[ice] = 1.05
+        momentum_mult[normal] = 0.95
+    else:
+        momentum_mult = np.ones(len(floor_reliability), dtype=float)
+        l5_ratio = np.ones(len(floor_reliability), dtype=float)
+
+    # Phase B Signal 3: Pace-Down Contrarian -- concentrated possessions = leverage
+    if pace_diff is not None:
+        pace_mult = np.ones_like(pace_diff)
+        pace_down = pace_diff < -5.0
+        pace_up = pace_diff > 5.0
+        pace_mult[pace_down] = 1.05
+        pace_mult[pace_up] = 1.02
+    else:
+        pace_mult = np.ones(len(floor_reliability), dtype=float)
+
+    raw = floor_mult * pac_mult * sieve_mult * momentum_mult * pace_mult
+    return np.clip(raw, 0.80, 1.20), l5_ratio
 
 
 def compute_voice_bass(dnp_mask: np.ndarray,
@@ -2691,13 +2861,14 @@ def conduct_voices(melody: np.ndarray,
                    bass: np.ndarray,
                    rhythm: np.ndarray,
                    has_cascade: np.ndarray,
-                   proj_own: np.ndarray) -> np.ndarray:
+                   proj_own: np.ndarray,
+                   l5_ratio: np.ndarray = None) -> np.ndarray:
     """Conductor: resolve conflicts between voices, return composite multiplier.
 
     Rule 1: Bass=0 kills via multiplication (no override needed).
     Rule 2: Strong melody + chalk penalty → soften rhythm penalty (floor 0.90).
     Rule 3: Melody/Harmony dissonance → dampen both toward neutral.
-    Rule 4: Cascade without momentum confirmation → reserved for Phase B (L5).
+    Rule 4 (Phase B): Cascade without momentum confirmation → dampen melody 60%.
     """
     # Work on copies to avoid mutating inputs
     melody_adj = melody.copy()
@@ -2717,6 +2888,14 @@ def conduct_voices(melody: np.ndarray,
     )
     melody_adj[dissonance] = 1.0 + (melody[dissonance] - 1.0) * 0.5
     harmony_adj[dissonance] = 1.0 + (harmony[dissonance] - 1.0) * 0.5
+
+    # Rule 4 (Phase B active): Cascade + normal momentum → dampen melody to 60% effect
+    # Normal momentum = L5 ratio 0.9-1.1 (neither hot nor ice)
+    if l5_ratio is not None:
+        has_cascade_flag = has_cascade.astype(bool)
+        l5_neutral = (l5_ratio >= 0.9) & (l5_ratio <= 1.1)
+        unconfirmed = has_cascade_flag & l5_neutral
+        melody_adj[unconfirmed] = 1.0 + (melody[unconfirmed] - 1.0) * 0.6
 
     composite = melody_adj * harmony_adj * bass * rhythm_adj
     return composite
@@ -2853,15 +3032,23 @@ def build_story_cards(
             key=lambda r: float(r.get("V3_ShadowBoostPct", 0.0)),
             reverse=True,
         )[:3]
-        top_drivers = [
-            {
+        top_drivers = []
+        for r in ranked:
+            _l5r = float(r.get("L5_Ratio", 1.0))
+            _vou = float(r.get("VegasOU", 0.0))
+            _pdiff = float(r.get("PaceDiff", 0.0))
+            _l5_label = ("hot" if _l5r > 1.3 else ("ice" if _l5r < 0.7 else "normal"))
+            _pace_label = ("down" if _pdiff < -5.0 else ("up" if _pdiff > 5.0 else "neutral"))
+            top_drivers.append({
                 "name": str(r["Name"]),
                 "boost_pct": round(float(r.get("V3_ShadowBoostPct", 0.0)), 2),
                 "reason": _top_voice_reason(r),
                 "conflicts": c_lookup.get(str(r["Name"]), []),
-            }
-            for r in ranked
-        ]
+                "l5_ratio": round(_l5r, 3),
+                "l5_momentum": _l5_label,
+                "vegas_ou": round(_vou, 1) if _vou > 0 else None,
+                "pace_context": _pace_label,
+            })
 
         cards.append(
             {
@@ -3303,8 +3490,86 @@ def main() -> int:
         _garb = df["GarbageTrap"].to_numpy(dtype=bool) if "GarbageTrap" in df.columns else None
         _stk = df["StackTargetBonus"].to_numpy(dtype=float) if "StackTargetBonus" in df.columns else np.ones(_n, dtype=float)
 
-        df["V3_Melody"] = compute_voice_melody(cascade, env_adj, _stk)
-        df["V3_Harmony"] = compute_voice_harmony(floor_reliability, pac_edge, sieve)
+        # Phase B: load matchup signals (L5 FPPG + pace diff) and Vegas environment
+        _db_path_v3 = str(get_backtest_db_path())
+        _slate_date_v3 = None
+        if hasattr(args, "csv_path") and args.csv_path:
+            import re as _re
+            _dm = _re.search(r"(\d{8})", str(args.csv_path))
+            if _dm:
+                _d = _dm.group(1)
+                _slate_date_v3 = f"{_d[:4]}-{_d[4:6]}-{_d[6:]}"
+
+        _matchup_sigs = load_matchup_signals(list(df["Name"]), _db_path_v3, _slate_date_v3)
+        _vegas_env = load_vegas_environment(_db_path_v3, _slate_date_v3)
+
+        # Build L5_FPPG column (default to projected = neutral ratio 1.0)
+        _proj_arr = df["Projected"].to_numpy(dtype=float)
+        _l5_fppg_arr = np.array([
+            _matchup_sigs.get(str(df["Name"].iloc[i]).strip().lower(), {}).get("l5_fppg", None)
+            for i in range(_n)
+        ], dtype=object)
+        _l5_fppg_arr = np.array([
+            _proj_arr[i] if v is None else float(v)
+            for i, v in enumerate(_l5_fppg_arr)
+        ], dtype=float)
+
+        # Build PaceDiff column (default 0 = neutral)
+        _pace_diff_arr = np.array([
+            _matchup_sigs.get(str(df["Name"].iloc[i]).strip().lower(), {}).get("pace_diff_pct", None)
+            for i in range(_n)
+        ], dtype=object)
+        _pace_diff_arr = np.array([
+            0.0 if v is None else float(v)
+            for v in _pace_diff_arr
+        ], dtype=float)
+
+        # Build VegasOU and TeamImplied columns (default 0 = use fallback)
+        _vegas_ou_arr = np.zeros(_n, dtype=float)
+        _team_implied_arr = np.zeros(_n, dtype=float)
+        if _vegas_env:
+            _game_keys_arr = df["GameKey"].to_numpy(dtype=str)
+            _team_arr = df["Team"].to_numpy(dtype=str) if "Team" in df.columns else None
+            _home_team_arr = df["HomeTeam"].to_numpy(dtype=str) if "HomeTeam" in df.columns else None
+            for _i in range(_n):
+                _gk = str(_game_keys_arr[_i]).upper()
+                if _gk in _vegas_env:
+                    _ve = _vegas_env[_gk]
+                    _vegas_ou_arr[_i] = _ve["ou"]
+                    if _home_team_arr is not None and _team_arr is not None:
+                        if str(_team_arr[_i]).upper() == str(_home_team_arr[_i]).upper():
+                            _team_implied_arr[_i] = _ve["home_implied"]
+                        else:
+                            _team_implied_arr[_i] = _ve["away_implied"]
+                    else:
+                        _team_implied_arr[_i] = (
+                            (_ve["home_implied"] + _ve["away_implied"]) / 2.0
+                            if _ve["home_implied"] > 0 and _ve["away_implied"] > 0
+                            else 0.0
+                        )
+
+        df["L5_FPPG"] = _l5_fppg_arr
+        df["PaceDiff"] = _pace_diff_arr
+        df["VegasOU"] = _vegas_ou_arr
+        df["TeamImplied"] = _team_implied_arr
+
+        _has_matchup = int((_l5_fppg_arr != _proj_arr).sum())
+        _has_vegas = int((_vegas_ou_arr > 0).sum())
+        print(f"  Phase B signals: matchup={_has_matchup}/{_n} players, "
+              f"vegas={_has_vegas}/{_n} players")
+
+        df["V3_Melody"] = compute_voice_melody(
+            cascade, env_adj, _stk,
+            vegas_ou=_vegas_ou_arr,
+            team_implied=_team_implied_arr,
+        )
+        df["V3_Harmony"], _l5_ratio_arr = compute_voice_harmony(
+            floor_reliability, pac_edge, sieve,
+            l5_fppg=_l5_fppg_arr,
+            projected=_proj_arr,
+            pace_diff=_pace_diff_arr,
+        )
+        df["L5_Ratio"] = _l5_ratio_arr
         df["V3_Bass"] = compute_voice_bass(_dnp_v3, _rot_risk, _rec_soft, _rec_hard, _q_msk, _garb)
         df["V3_Rhythm"] = compute_voice_rhythm(
             own_leverage,
@@ -3320,6 +3585,7 @@ def main() -> int:
             df["V3_Rhythm"].to_numpy(),
             cascade > 0,
             df["ProjOwn"].to_numpy(),
+            l5_ratio=_l5_ratio_arr,
         )
         # V3 Leverage: single formula (OptimalPct - ProjOwn) × composite
         df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) * df["V3_Composite"]
