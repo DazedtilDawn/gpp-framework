@@ -2087,6 +2087,7 @@ def build_gpp_lineups(
     archetypes: Optional[List[LineupArchetype]] = None,
     prior_lineups: Optional[List[Dict[str, object]]] = None,
     surprise_score_arr: Optional[np.ndarray] = None,
+    use_v3: bool = False,
 ) -> List[Dict[str, object]]:
     print("\n=== PHASE 8: Lineup Builder ===")
     n_players = len(df)
@@ -2099,6 +2100,8 @@ def build_gpp_lineups(
     salaries = df["Salary"].to_numpy(dtype=float)
     projected = df["Projected"].to_numpy(dtype=float)
     leverage = df["Leverage"].to_numpy(dtype=float)
+    # V3: load composite column if available (computed in Phase 6 when --v3)
+    v3_comp = df["V3_Composite"].to_numpy(dtype=float) if (use_v3 and "V3_Composite" in df.columns) else None
     optimal_pct = np.clip(df["OptimalPct"].to_numpy(dtype=float), 0.0, None)
     proj_own = df["ProjOwn"].to_numpy(dtype=float)
     ceiling = df["Ceiling"].to_numpy(dtype=float)
@@ -2184,21 +2187,31 @@ def build_gpp_lineups(
     optimal_component = np.clip(optimal_pct / 100.0, 0.0, None)
     floor_mult = np.clip(1.0 + (0.35 * floor_reliability), 0.75, 1.35)
 
-    weights = optimal_component * leverage_component * hot_boost * floor_mult
-    # Rotation risk: soft penalty for players with L5 avg 8–14 minutes (0.7x weight)
-    # Fix 2.6: Variables always initialized — no guard needed
-    weights[rotation_risk] *= 0.7
-    # Fix 2.6: Variables always initialized — no guard needed
-    weights[recency_soft] *= 0.5
-    # Salary floor soft penalty: players under $3,500 get 0.5x sampling weight
-    cheap_punt_mask = salaries < 3500.0
-    weights[cheap_punt_mask] *= 0.5
-    # P0: Inject stack target affinity into sampling — ensures top target teams
-    # are adequately represented in the candidate pool (Forge/Catalyst consensus)
-    if "StackTargetBonus" in df.columns:
-        weights = weights * df["StackTargetBonus"].to_numpy(dtype=float)
-    # 1A: Zero out DNP candidates entirely from candidate pool
-    weights[dnp_mask] = 0.0
+    if use_v3 and v3_comp is not None:
+        # V3: replace additive soup with multiplicative composite
+        # Bass voice already encodes dnp/rotation/recency/q-status
+        # Melody already encodes stack target affinity
+        # Harmony already encodes floor_reliability
+        weights = optimal_component * v3_comp
+        cheap_punt_mask = salaries < 3500.0
+        weights[cheap_punt_mask] *= 0.5
+        weights[dnp_mask] = 0.0  # Belt-and-suspenders: Bass=0 already does this
+    else:
+        weights = optimal_component * leverage_component * hot_boost * floor_mult
+        # Rotation risk: soft penalty for players with L5 avg 8–14 minutes (0.7x weight)
+        # Fix 2.6: Variables always initialized — no guard needed
+        weights[rotation_risk] *= 0.7
+        # Fix 2.6: Variables always initialized — no guard needed
+        weights[recency_soft] *= 0.5
+        # Salary floor soft penalty: players under $3,500 get 0.5x sampling weight
+        cheap_punt_mask = salaries < 3500.0
+        weights[cheap_punt_mask] *= 0.5
+        # P0: Inject stack target affinity into sampling — ensures top target teams
+        # are adequately represented in the candidate pool (Forge/Catalyst consensus)
+        if "StackTargetBonus" in df.columns:
+            weights = weights * df["StackTargetBonus"].to_numpy(dtype=float)
+        # 1A: Zero out DNP candidates entirely from candidate pool
+        weights[dnp_mask] = 0.0
     # Fix 2.1: Zero out sim outcomes for ALL excluded players (unified mask)
     outcomes[:, dnp_mask] = 0.0
     optimal_pct[dnp_mask] = 0.0
@@ -2254,6 +2267,7 @@ def build_gpp_lineups(
             "has_ultra_leverage": bool(np.any(ultra_leverage_mask[lineup_arr])),
             "surprise_component": float(np.mean(surprise_score_arr[lineup_arr])) if surprise_score_arr is not None else 0.5,
             "stack_target_mult": stk_mult,
+            "v3_composite_mean": float(v3_comp[lineup_arr].mean()) if (use_v3 and v3_comp is not None) else 1.0,
         }
 
     for _ in range(candidate_count):
@@ -2321,30 +2335,39 @@ def build_gpp_lineups(
             cw = arch.correlation_weight
             fw = arch.floor_weight
             cew = arch.ceiling_weight
-            gpp_score = (c["projected"]
-                         * (c["correlation_base"] ** cw)
-                         * c["bringback_penalty"]
-                         * (c["leverage_bonus"] ** lw)
-                         * (c["floor_bonus"] ** fw)
-                         * (c["ceiling_bonus"] ** cew))
 
-            # 2C: Surprise Score blend
-            # Players with high surprise rate × magnitude × low ownership get a boost
-            # Neutral surprise = 0.5 (rate=0.1, mag=5, uniqueness=1.0)
-            lineup_surprise = c.get("surprise_component", 0.5)
-            surprise_weight = 0.3
-            # Normalize: scores above 0.5 (neutral) boost, below 0.5 reduce
-            surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
-            surprise_mult = max(0.7, min(1.5, surprise_mult))  # cap swing at ±30%/+50%
-            gpp_score = gpp_score * surprise_mult
+            if use_v3:
+                # V3: clean composite replaces multi-signal additive scoring
+                # floor_reliability: ONLY in Harmony voice (not fl_bonus here)
+                # SurpriseBonus: ONLY in Rhythm voice (not surprise_mult here)
+                # hot_boost/cold_bounce: replaced by Bass voice
+                lineup_v3_mean = c.get("v3_composite_mean", 1.0)
+                gpp_score = c["projected"] * lineup_v3_mean
+            else:
+                gpp_score = (c["projected"]
+                             * (c["correlation_base"] ** cw)
+                             * c["bringback_penalty"]
+                             * (c["leverage_bonus"] ** lw)
+                             * (c["floor_bonus"] ** fw)
+                             * (c["ceiling_bonus"] ** cew))
 
-            # Stack target affinity: boost lineups with top stack targets
-            gpp_score = gpp_score * c.get("stack_target_mult", 1.0)
+                # 2C: Surprise Score blend
+                # Players with high surprise rate × magnitude × low ownership get a boost
+                # Neutral surprise = 0.5 (rate=0.1, mag=5, uniqueness=1.0)
+                lineup_surprise = c.get("surprise_component", 0.5)
+                surprise_weight = 0.3
+                # Normalize: scores above 0.5 (neutral) boost, below 0.5 reduce
+                surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
+                surprise_mult = max(0.7, min(1.5, surprise_mult))  # cap swing at ±30%/+50%
+                gpp_score = gpp_score * surprise_mult
 
-            # Soft bonuses: use max() to prevent co-fire double-bonus
-            _ultra = 1.08 if c.get("has_ultra_leverage", False) else 1.0
-            _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
-            gpp_score *= max(_ultra, _breaker)  # best of, not compound
+                # Stack target affinity: boost lineups with top stack targets
+                gpp_score = gpp_score * c.get("stack_target_mult", 1.0)
+
+                # Soft bonuses: use max() to prevent co-fire double-bonus
+                _ultra = 1.08 if c.get("has_ultra_leverage", False) else 1.0
+                _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
+                gpp_score *= max(_ultra, _breaker)  # best of, not compound
 
             arch_pool.append({**c, "gpp_score": float(gpp_score)})
 
@@ -2367,26 +2390,31 @@ def build_gpp_lineups(
                 cw = arch.correlation_weight
                 fw = arch.floor_weight
                 cew = arch.ceiling_weight
-                gpp_score = (c["projected"]
-                             * (c["correlation_base"] ** cw)
-                             * c["bringback_penalty"]
-                             * (c["leverage_bonus"] ** lw)
-                             * (c["floor_bonus"] ** fw)
-                             * (c["ceiling_bonus"] ** cew))
 
-                lineup_surprise = c.get("surprise_component", 0.5)
-                surprise_weight = 0.3
-                surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
-                surprise_mult = max(0.7, min(1.5, surprise_mult))
-                gpp_score = gpp_score * surprise_mult
+                if use_v3:
+                    lineup_v3_mean = c.get("v3_composite_mean", 1.0)
+                    gpp_score = c["projected"] * lineup_v3_mean
+                else:
+                    gpp_score = (c["projected"]
+                                 * (c["correlation_base"] ** cw)
+                                 * c["bringback_penalty"]
+                                 * (c["leverage_bonus"] ** lw)
+                                 * (c["floor_bonus"] ** fw)
+                                 * (c["ceiling_bonus"] ** cew))
 
-                # Stack target affinity
-                gpp_score = gpp_score * c.get("stack_target_mult", 1.0)
+                    lineup_surprise = c.get("surprise_component", 0.5)
+                    surprise_weight = 0.3
+                    surprise_mult = 1.0 + surprise_weight * (lineup_surprise / 0.5 - 1.0)
+                    surprise_mult = max(0.7, min(1.5, surprise_mult))
+                    gpp_score = gpp_score * surprise_mult
 
-                # Soft bonuses (same as main path)
-                _ultra = 1.08 if c.get("has_ultra_leverage", False) else 1.0
-                _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
-                gpp_score *= max(_ultra, _breaker)
+                    # Stack target affinity
+                    gpp_score = gpp_score * c.get("stack_target_mult", 1.0)
+
+                    # Soft bonuses (same as main path)
+                    _ultra = 1.08 if c.get("has_ultra_leverage", False) else 1.0
+                    _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
+                    gpp_score *= max(_ultra, _breaker)
 
                 arch_pool.append({**c, "gpp_score": float(gpp_score)})
 
@@ -3144,6 +3172,66 @@ def main() -> int:
     )
     df["FloorReliability"] = floor_reliability
     df["OwnEV"] = df["Leverage"] * df["Projected"]
+
+    # V3 Harmony Engine: compute voice columns + replace Leverage when --v3
+    if getattr(args, "v3", False):
+        _n = len(df)
+        _hcf = df["HotCold_Flag"].to_numpy(dtype=str)
+        _hcp = df["HotCold_Pct"].to_numpy(dtype=float)
+        # Bass: DNP mask (same logic as Phase 8)
+        _dnp_v3 = (_hcp <= -40.0)
+        if "L5_Minutes" in df.columns:
+            _l5m = df["L5_Minutes"].to_numpy(dtype=float)
+            _rot_excl = (_l5m < 8.0) & (_l5m > 0.0)
+            _rot_risk = (_l5m >= 8.0) & (_l5m < 14.0)
+            _dnp_v3 = _dnp_v3 | _rot_excl
+        else:
+            _rot_risk = np.zeros(_n, dtype=bool)
+        if "DaysSinceLastGame" in df.columns:
+            _dslg = df["DaysSinceLastGame"].to_numpy(dtype=float)
+            _valid_d = ~np.isnan(_dslg)
+            _rec_hard = _valid_d & (_dslg > 14.0)
+            _rec_soft = _valid_d & (_dslg > 7.0) & (_dslg <= 14.0)
+            _dnp_v3 = _dnp_v3 | _rec_hard
+        else:
+            _rec_hard = np.zeros(_n, dtype=bool)
+            _rec_soft = np.zeros(_n, dtype=bool)
+        if "Status" in df.columns:
+            _q_st = df["Status"].to_numpy(dtype=str)
+            _q_msk = np.isin(_q_st, ["Q", "GTD", "QUESTIONABLE"])
+        else:
+            _q_msk = None
+        _garb = df["GarbageTrap"].to_numpy(dtype=bool) if "GarbageTrap" in df.columns else None
+        _stk = df["StackTargetBonus"].to_numpy(dtype=float) if "StackTargetBonus" in df.columns else np.ones(_n, dtype=float)
+
+        df["V3_Melody"] = compute_voice_melody(cascade, env_adj, _stk)
+        df["V3_Harmony"] = compute_voice_harmony(floor_reliability, pac_edge, sieve)
+        df["V3_Bass"] = compute_voice_bass(_dnp_v3, _rot_risk, _rec_soft, _rec_hard, _q_msk, _garb)
+        df["V3_Rhythm"] = compute_voice_rhythm(
+            own_leverage,
+            df["Salary"].to_numpy(dtype=float),
+            df["Projected"].to_numpy(dtype=float),
+            df["SurpriseBonus"].to_numpy(dtype=float),
+            args.gpp_strength,
+        )
+        df["V3_Composite"] = conduct_voices(
+            df["V3_Melody"].to_numpy(),
+            df["V3_Harmony"].to_numpy(),
+            df["V3_Bass"].to_numpy(),
+            df["V3_Rhythm"].to_numpy(),
+            cascade > 0,
+            df["ProjOwn"].to_numpy(),
+        )
+        # V3 Leverage: single formula (OptimalPct - ProjOwn) × composite
+        df["Leverage"] = (df["OptimalPct"] - df["ProjOwn"]) * df["V3_Composite"]
+        df["OwnEV"] = df["Leverage"] * df["Projected"]
+        print(
+            f"  🎼 V3 Harmony Engine: voices computed "
+            f"(M={df['V3_Melody'].mean():.3f} H={df['V3_Harmony'].mean():.3f} "
+            f"B={df['V3_Bass'].mean():.3f} R={df['V3_Rhythm'].mean():.3f} "
+            f"→ composite mean={df['V3_Composite'].mean():.3f})"
+        )
+
     print(f"Computed leverage metrics from {valid_optimal_sims:,} valid optimal lineups.")
     if args.gpp_strength > 0:
         print(f"Ownership leverage: gpp_strength={args.gpp_strength:.1f} "
@@ -3248,6 +3336,7 @@ def main() -> int:
         candidate_count=20000,  # larger pool shared across archetypes
         archetypes=arch_list,
         surprise_score_arr=_surprise_scores,
+        use_v3=getattr(args, "v3", False),
     )
     print_lineups(lineups)
 
