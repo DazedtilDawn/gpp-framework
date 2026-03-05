@@ -215,6 +215,8 @@ def parse_args() -> argparse.Namespace:
                         help="Comma-separated player names to hard-exclude before optimization")
     parser.add_argument("--db-path", type=str, default="",
                         help="Optional explicit backtest.db path override")
+    parser.add_argument("--v3-shadow", action=argparse.BooleanOptionalAction, default=True,
+                        help="Enable v3 lane/conductor shadow scoring + story cards (non-blocking)")
     return parser.parse_args()
 
 
@@ -2449,6 +2451,178 @@ def print_lineups(lineups: Sequence[Dict[str, object]]) -> None:
         print(f"  Stack: {lineup['stack']}")
 
 
+
+
+def _col(df: pd.DataFrame, key: str, default: float = 0.0) -> np.ndarray:
+    if key in df.columns:
+        return pd.to_numeric(df[key], errors="coerce").fillna(default).to_numpy(dtype=float)
+    return np.full(len(df), default, dtype=float)
+
+
+def _v3_mult(raw: np.ndarray, scale: float = 1.0, lo: float = 0.8, hi: float = 1.2) -> np.ndarray:
+    z = np.tanh(np.clip(raw / max(scale, 1e-6), -4.0, 4.0))
+    return np.clip(1.0 + (0.2 * z), lo, hi)
+
+
+def compute_v3_voice_shadow(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, object]]]:
+    """Compute non-blocking v3 voice lanes + conflict logs.
+
+    Shadow-only: does NOT affect lineup selection in Phase A.
+    """
+    out = df.copy()
+
+    projected = _col(out, "Projected")
+    proj_own = _col(out, "ProjOwn")
+    optimal = _col(out, "OptimalPct")
+    own_lev = _col(out, "OwnershipLeverage")
+    surprise = _col(out, "SurpriseBonus")
+    pac = _col(out, "PACEdge")
+    sieve = _col(out, "SieveBonus")
+    cascade = _col(out, "CascadeBonus")
+    env = _col(out, "EnvCeilAdj")
+    floor_rel = _col(out, "FloorReliability")
+    stack_bonus = _col(out, "StackTargetBonus", default=1.0)
+
+    dnp = _col(out, "DNPHardFilter")
+    l5_min = _col(out, "L5_Minutes")
+    days_since = _col(out, "DaysSinceLastGame")
+
+    rotation_risk = ((l5_min >= 8.0) & (l5_min < 14.0)).astype(float)
+    recency_soft = ((days_since > 7.0) & (days_since <= 14.0)).astype(float)
+
+    # Voice raws (bounded in transform step)
+    proj_std = max(float(np.std(projected)), 1.0)
+    melody_raw = (
+        0.35 * cascade
+        + 0.25 * env
+        + 0.20 * ((stack_bonus - 1.0) * 10.0)
+        + 0.20 * ((projected - projected.mean()) / proj_std)
+    )
+
+    harmony_raw = (
+        0.45 * pac
+        + 0.35 * sieve
+        + 0.20 * ((floor_rel - 0.5) * 4.0)
+    )
+
+    bass_raw = (
+        -1.20 * dnp
+        -0.60 * rotation_risk
+        -0.50 * recency_soft
+        +0.20 * floor_rel
+    )
+
+    rhythm_raw = (
+        0.45 * own_lev
+        + 0.35 * surprise
+        + 0.20 * ((optimal - proj_own) / 10.0)
+    )
+
+    m_mel = _v3_mult(melody_raw, scale=2.0)
+    m_har = _v3_mult(harmony_raw, scale=2.0)
+    m_bas = _v3_mult(bass_raw, scale=2.0)
+    m_rhy = _v3_mult(rhythm_raw, scale=2.0)
+
+    score_shadow = projected * m_mel * m_har * m_bas * m_rhy
+    boost_pct = ((score_shadow / np.clip(projected, 1e-6, None)) - 1.0) * 100.0
+
+    out["V3_MelodyMult"] = m_mel
+    out["V3_HarmonyMult"] = m_har
+    out["V3_BassMult"] = m_bas
+    out["V3_RhythmMult"] = m_rhy
+    out["V3_ShadowScore"] = score_shadow
+    out["V3_ShadowBoostPct"] = boost_pct
+
+    conflicts: List[Dict[str, object]] = []
+    names = out["Name"].astype(str).tolist()
+    for i, n in enumerate(names):
+        reasons = []
+        if m_mel[i] > 1.08 and m_bas[i] < 0.95:
+            reasons.append("story_up_vs_safety_down")
+        if m_rhy[i] > 1.08 and m_har[i] < 0.95:
+            reasons.append("market_up_vs_confirmation_down")
+        if m_mel[i] > 1.08 and m_har[i] < 0.95:
+            reasons.append("opportunity_without_confirmation")
+        if reasons:
+            conflicts.append({
+                "name": n,
+                "reasons": reasons,
+                "melody": float(m_mel[i]),
+                "harmony": float(m_har[i]),
+                "bass": float(m_bas[i]),
+                "rhythm": float(m_rhy[i]),
+            })
+
+    return out, conflicts
+
+
+def _top_voice_reason(row: pd.Series) -> str:
+    pairs = {
+        "melody": float(row.get("V3_MelodyMult", 1.0)),
+        "harmony": float(row.get("V3_HarmonyMult", 1.0)),
+        "bass": float(row.get("V3_BassMult", 1.0)),
+        "rhythm": float(row.get("V3_RhythmMult", 1.0)),
+    }
+    lane = max(pairs, key=pairs.get)
+    return f"{lane}+ ({pairs[lane]:.2f}x)"
+
+
+def build_story_cards(
+    lineups: Sequence[Dict[str, object]],
+    df: pd.DataFrame,
+    conflicts: Sequence[Dict[str, object]],
+) -> List[Dict[str, object]]:
+    if not lineups:
+        return []
+
+    c_lookup = {str(c.get("name")): c.get("reasons", []) for c in conflicts}
+    idx = {str(r["Name"]): r for _, r in df.iterrows()}
+    cards: List[Dict[str, object]] = []
+
+    for li, lu in enumerate(lineups, start=1):
+        players = [str(p) for p in lu.get("players", [])]
+        rows = [idx[p] for p in players if p in idx]
+        if not rows:
+            continue
+
+        melody_avg = float(np.mean([float(r.get("V3_MelodyMult", 1.0)) for r in rows]))
+        harmony_avg = float(np.mean([float(r.get("V3_HarmonyMult", 1.0)) for r in rows]))
+        bass_avg = float(np.mean([float(r.get("V3_BassMult", 1.0)) for r in rows]))
+        rhythm_avg = float(np.mean([float(r.get("V3_RhythmMult", 1.0)) for r in rows]))
+
+        ranked = sorted(
+            rows,
+            key=lambda r: float(r.get("V3_ShadowBoostPct", 0.0)),
+            reverse=True,
+        )[:3]
+        top_drivers = [
+            {
+                "name": str(r["Name"]),
+                "boost_pct": round(float(r.get("V3_ShadowBoostPct", 0.0)), 2),
+                "reason": _top_voice_reason(r),
+                "conflicts": c_lookup.get(str(r["Name"]), []),
+            }
+            for r in ranked
+        ]
+
+        cards.append(
+            {
+                "lineup_index": li,
+                "archetype": lu.get("archetype", ""),
+                "lane_multipliers": {
+                    "melody": round(melody_avg, 3),
+                    "harmony": round(harmony_avg, 3),
+                    "bass": round(bass_avg, 3),
+                    "rhythm": round(rhythm_avg, 3),
+                },
+                "top_drivers": top_drivers,
+                "conflict_count": int(sum(1 for p in players if c_lookup.get(p))),
+            }
+        )
+
+    return cards
+
+
 def save_artifacts(
     df: pd.DataFrame,
     lineups: Sequence[Dict[str, object]],
@@ -2457,6 +2631,8 @@ def save_artifacts(
     slate_type: str,
     game_env: Dict[str, Dict[str, object]],
     sim_count: int,
+    story_cards: Optional[Sequence[Dict[str, object]]] = None,
+    conflict_logs: Optional[Sequence[Dict[str, object]]] = None,
 ) -> Tuple[Path, Path]:
     print("\n=== PHASE 10: Save Artifacts ===")
     artifact_dir = Path("data/artifacts")
@@ -2511,6 +2687,8 @@ def save_artifacts(
         "lineups": list(lineups),
         "leverage_plays": list(leverage_plays),
         "chalk_traps": list(chalk_traps),
+        "story_cards": list(story_cards or []),
+        "v3_conflicts": list(conflict_logs or []),
     }
 
     with dated_path.open("w", encoding="utf-8") as fh:
@@ -2908,6 +3086,23 @@ def main() -> int:
     else:
         df["StackTargetBonus"] = np.ones(len(df), dtype=float)
 
+    # Phase A scaffold: v3 lane/conductor shadow pass (non-blocking)
+    v3_conflicts: List[Dict[str, object]] = []
+    story_cards: List[Dict[str, object]] = []
+    if getattr(args, "v3_shadow", True):
+        df, v3_conflicts = compute_v3_voice_shadow(df)
+        if len(df):
+            print("\n=== V3 SHADOW: Voice Lanes ===")
+            print(
+                "  Lane means: "
+                f"Melody={df['V3_MelodyMult'].mean():.3f} "
+                f"Harmony={df['V3_HarmonyMult'].mean():.3f} "
+                f"Bass={df['V3_BassMult'].mean():.3f} "
+                f"Rhythm={df['V3_RhythmMult'].mean():.3f}"
+            )
+            if v3_conflicts:
+                print(f"  Conductor conflicts logged: {len(v3_conflicts)}")
+
     # Build all lineups from a shared candidate pool
     # Each archetype scores/filters the same pool differently
     lineups = build_gpp_lineups(
@@ -2925,6 +3120,11 @@ def main() -> int:
     )
     print_lineups(lineups)
 
+    if getattr(args, "v3_shadow", True):
+        story_cards = build_story_cards(lineups, df, v3_conflicts)
+        if story_cards:
+            print(f"  Story cards generated: {len(story_cards)}")
+
     save_artifacts(
         df=df,
         lineups=lineups,
@@ -2933,6 +3133,8 @@ def main() -> int:
         slate_type=slate_type,
         game_env=game_env,
         sim_count=args.sims,
+        story_cards=story_cards,
+        conflict_logs=v3_conflicts,
     )
 
     elapsed = time.perf_counter() - start
