@@ -639,7 +639,7 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
             WITH ranked AS (
                 SELECT player_name, game_date, pac_delta, fp_per_min, minutes,
                        season_avg_min, quality_flag, game_margin,
-                       ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY game_date DESC) as rn
+                       ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY period_date DESC) as rn
                 FROM pac_data
                 WHERE fp_per_min > 0 AND minutes > 0
             )
@@ -751,7 +751,7 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
             recent = db2.execute("""
                 WITH latest AS (
                     SELECT player_name, game_margin, minutes, season_avg_min,
-                           ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY game_date DESC) as rn
+                           ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY period_date DESC) as rn
                     FROM pac_data WHERE minutes > 0
                 )
                 SELECT player_name, game_margin, minutes, season_avg_min
@@ -1945,7 +1945,7 @@ def compute_l5_averages(players: list, db_path: str) -> dict:
                 SELECT actual_fp FROM backtest
                 WHERE LOWER(TRIM(name)) = ?
                   AND actual_fp IS NOT NULL
-                ORDER BY game_date DESC
+                ORDER BY period_date DESC
                 LIMIT 5
             """, (name_norm,)).fetchall()
             if rows and len(rows) >= 1:
@@ -1979,9 +1979,9 @@ def compute_l5_minutes(players: list, db_path: str) -> dict:
             name_norm = name.strip().lower()
             rows = conn.execute("""
                 SELECT minutes FROM pac_data
-                WHERE LOWER(TRIM(player_name)) = ?
+                WHERE LOWER(TRIM(name)) = ?
                   AND minutes IS NOT NULL
-                ORDER BY game_date DESC
+                ORDER BY period_date DESC
                 LIMIT 5
             """, (name_norm,)).fetchall()
             if rows and len(rows) >= 1:
@@ -2019,10 +2019,10 @@ def compute_days_since_last_game(players: list, db_path: str, reference_date: Op
             last_date = None
             row = conn.execute("""
                 SELECT game_date FROM pac_data
-                WHERE LOWER(TRIM(player_name)) = ?
+                WHERE LOWER(TRIM(name)) = ?
                   AND actual_fp IS NOT NULL AND actual_fp > 0
                   AND game_date IS NOT NULL
-                ORDER BY game_date DESC
+                ORDER BY period_date DESC
                 LIMIT 1
             """, (name_norm,)).fetchone()
             if row and row[0]:
@@ -2086,15 +2086,15 @@ def load_matchup_signals(players: list, db_path: str, slate_date: str = None) ->
             if slate_date:
                 rows = conn.execute(
                     "SELECT l5_fppg, pace_diff_pct FROM player_matchup "
-                    "WHERE LOWER(TRIM(player_name)) = ? AND game_date <= ? "
-                    "ORDER BY game_date DESC LIMIT 1",
+                    "WHERE LOWER(TRIM(name)) = ? AND period_date <= ? "
+                    "ORDER BY period_date DESC LIMIT 1",
                     (name_norm, slate_date),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT l5_fppg, pace_diff_pct FROM player_matchup "
-                    "WHERE LOWER(TRIM(player_name)) = ? "
-                    "ORDER BY game_date DESC LIMIT 1",
+                    "WHERE LOWER(TRIM(name)) = ? "
+                    "ORDER BY period_date DESC LIMIT 1",
                     (name_norm,),
                 ).fetchall()
             if rows:
@@ -2148,10 +2148,10 @@ def load_vegas_environment(db_path: str, slate_date: str = None) -> dict:
                         home_col if home_col else "NULL",
                         away_col if away_col else "NULL"]
 
-        if slate_date and "game_date" in cols:
+        if slate_date and "period_date" in cols:
             rows = conn.execute(
                 f"SELECT {', '.join(select_parts)} FROM game_environment "
-                f"WHERE game_date = ?",
+                f"WHERE period_date = ?",
                 (slate_date,),
             ).fetchall()
         else:
