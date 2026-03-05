@@ -12,6 +12,8 @@ import os
 import unicodedata
 from fabric_integration import (compute_game_script_multipliers, simulate_field_from_df,
                                  print_fabric_analysis, game_script_probabilities)
+from edge_narrative import (build_world_states, print_narrative_analysis,
+                            save_narrative_to_memory)
 import json
 import re
 import sys
@@ -3810,6 +3812,47 @@ def main() -> int:
         _field = simulate_field_from_df(df, n_sims=30000, salary_cap=args.salary_cap,
                                          min_salary=args.min_salary)
         print_fabric_analysis(lineups, _field, _fabric_game_scripts)
+
+        # ── FABRIC: Edge Narrative Intelligence ──
+        # Build games metadata from DB results for world state construction
+        _games_meta = {}
+        for gk_raw, gdata in _game_groups.items():
+            gk_clean = gk_raw.replace(" ", "")
+            if gk_clean in _vegas:
+                v = _vegas[gk_clean]
+                _games_meta[gk_raw] = {
+                    "spread": v["spread"], "ou": v["ou"],
+                    "home": v.get("home", ""), "away": v.get("away", ""),
+                }
+            else:
+                parts = gk_clean.split("@")
+                if len(parts) == 2:
+                    rev = f"{parts[1]}@{parts[0]}"
+                    if rev in _vegas:
+                        v = _vegas[rev]
+                        _games_meta[gk_raw] = {
+                            "spread": v["spread"], "ou": v["ou"],
+                            "home": v.get("home", ""), "away": v.get("away", ""),
+                        }
+
+        # Enrich lineups with field frequency data for coherence scoring
+        if _field:
+            n_valid = max(_field["valid_lineups"], 1)
+            for lu in lineups:
+                pf = {}
+                for name in lu.get("players", []):
+                    freq = _field["player_frequency"].get(name, 0) / n_valid * 100
+                    pf[name] = round(freq, 1)
+                lu["player_freqs"] = pf
+
+        _game_count = len(_fabric_game_scripts)
+        print_narrative_analysis(lineups, _fabric_game_scripts, _games_meta,
+                                 _field, _game_count)
+        save_narrative_to_memory(
+            build_world_states(_fabric_game_scripts, _games_meta),
+            lineups, _fabric_game_scripts,
+            datetime.now().strftime("%Y-%m-%d"),
+        )
 
     if getattr(args, "v3", False):
         print_v3_story_cards(lineups, df)
