@@ -2462,6 +2462,105 @@ def build_gpp_lineups(
     return result_lineups
 
 
+
+def print_v3_story_cards(lineups: Sequence[Dict[str, object]], df: pd.DataFrame) -> None:
+    """Print V3 Harmony Engine Story Cards for each lineup.
+
+    Each player gets: icon + name (team) M=x.xx H=x.xx B=x.xx R=x.xx → composite
+    Classification: 🎵 CRESCENDO (all voices >1.05), ⚠️ DISSONANCE (melody/harmony conflict), 🎶 normal
+    Lineup narrative: stack structure + top crescendo plays.
+    """
+    if not lineups:
+        return
+
+    # Build name→row index lookup
+    name_to_idx: Dict[str, int] = {}
+    for i, row_name in enumerate(df["Name"].astype(str).tolist()):
+        name_to_idx[row_name] = i
+
+    has_voices = all(c in df.columns for c in ["V3_Melody", "V3_Harmony", "V3_Bass", "V3_Rhythm", "V3_Composite"])
+    if not has_voices:
+        print("
+  (V3 Story Cards: voice columns missing — skipped)")
+        return
+
+    v3_melody = df["V3_Melody"].to_numpy(dtype=float)
+    v3_harmony = df["V3_Harmony"].to_numpy(dtype=float)
+    v3_bass = df["V3_Bass"].to_numpy(dtype=float)
+    v3_rhythm = df["V3_Rhythm"].to_numpy(dtype=float)
+    v3_composite = df["V3_Composite"].to_numpy(dtype=float)
+    teams_arr = df["Team"].astype(str).to_numpy()
+
+    print("
+" + "=" * 60)
+    print("📜 V3 HARMONY ENGINE — STORY CARDS")
+    print("=" * 60)
+
+    for li, lineup in enumerate(lineups, start=1):
+        players = [str(p) for p in lineup.get("players", [])]
+        arch_label = lineup.get("archetype", "")
+        arch_str = f" [{arch_label}]" if arch_label else ""
+        print(f"
+🎼 LINEUP #{li}{arch_str}")
+        print(f"   {'Player':<24} {'Team':>4}  {'M':>5} {'H':>5} {'B':>5} {'R':>5}  {'→':>1}  {'Comp':>5}  {'Class'}")
+        print(f"   {'-'*70}")
+
+        crescendo_plays = []
+        team_list = []
+
+        for pname in players:
+            idx = name_to_idx.get(pname)
+            if idx is None:
+                print(f"   🎶 {pname:<24} (data unavailable)")
+                continue
+            m = float(v3_melody[idx])
+            h = float(v3_harmony[idx])
+            b = float(v3_bass[idx])
+            r = float(v3_rhythm[idx])
+            comp = float(v3_composite[idx])
+            team = str(teams_arr[idx])
+            team_list.append(team)
+
+            # Classify
+            crescendo = (m > 1.05) and (h > 1.05) and (r > 1.05)
+            dissonance = ((m > 1.10) and (h < 0.90)) or ((m < 0.90) and (h > 1.10))
+            if crescendo:
+                icon = "🎵"
+                label = "CRESCENDO"
+                crescendo_plays.append(pname)
+            elif dissonance:
+                icon = "⚠️ "
+                label = "DISSONANCE"
+            else:
+                icon = "🎶"
+                label = ""
+
+            print(f"   {icon} {pname:<22} ({team:>3})  "
+                  f"{m:>5.2f} {h:>5.2f} {b:>5.2f} {r:>5.2f}  →  {comp:>5.2f}x  {label}")
+
+        # Lineup narrative
+        if team_list:
+            from collections import Counter as _Counter
+            tc = _Counter(team_list).most_common(3)
+            stack_str = "-".join(str(cnt) for _, cnt in tc[:2])
+            primary = tc[0][0] if tc else "?"
+            secondary = tc[1][0] if len(tc) > 1 else ""
+            stack_label = f"{stack_str} stack ({primary}"
+            if secondary:
+                stack_label += f" + {secondary}"
+            stack_label += ")"
+            print(f"
+   Narrative: {stack_label}")
+            if crescendo_plays:
+                print(f"   Top crescendo: {', '.join(crescendo_plays[:3])}")
+            print(f"   GPP Score: {lineup.get('gpp_score', 0.0):.2f} | "
+                  f"Proj: {lineup.get('projected', 0.0):.1f} | "
+                  f"Salary: ${lineup.get('salary', 0):,}")
+
+    print("
+" + "=" * 60)
+
+
 def print_lineups(lineups: Sequence[Dict[str, object]]) -> None:
     print("\n=== PHASE 9: Recommended Lineups ===")
     if not lineups:
@@ -3339,6 +3438,9 @@ def main() -> int:
         use_v3=getattr(args, "v3", False),
     )
     print_lineups(lineups)
+
+    if getattr(args, "v3", False):
+        print_v3_story_cards(lineups, df)
 
     if getattr(args, "v3_shadow", True):
         story_cards = build_story_cards(lineups, df, v3_conflicts)
