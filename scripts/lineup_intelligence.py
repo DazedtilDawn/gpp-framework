@@ -38,6 +38,31 @@ def role_for_salary(salary: object) -> str:
     return "catalyst"
 
 
+def participation_state(player: dict) -> str:
+    trust = dict(player.get("participationTrust", {}) or {})
+    return str(
+        trust.get("currentState")
+        or trust.get("gateStatus")
+        or ("warn" if player.get("trustFragile") or player.get("trust_fragile") else "pass")
+    ).strip().lower() or "pass"
+
+
+def trust_penalty(player: dict) -> int:
+    return safe_int(player.get("trustPenaltyPoints", player.get("trust_penalty_points", 0)))
+
+
+def is_unsupported_cheap_value(player: dict) -> bool:
+    salary = safe_float(player.get("salary"))
+    projected = safe_float(player.get("projected"))
+    return participation_state(player) == "warn" and salary <= 5000.0 and projected >= 12.0
+
+
+def is_unsupported_cheap_core(player: dict) -> bool:
+    salary = safe_float(player.get("salary"))
+    projected = safe_float(player.get("projected"))
+    return participation_state(player) == "warn" and salary <= 5000.0 and projected >= 15.0
+
+
 def build_player_lookup(player_cards: Sequence[dict]) -> Dict[str, dict]:
     return {
         str(card.get("name", "")).strip(): dict(card)
@@ -131,24 +156,24 @@ def strongest_signal_label(
 
 
 def weakest_assumption_label(
-    bridge_players: Sequence[dict],
+    trust_fragile_players: Sequence[dict],
     high_bust_players: Sequence[dict],
     stack_team_max: int,
     stack_game_max: int,
     conflict_count: int,
     catalyst_count: int,
 ) -> str:
+    if trust_fragile_players:
+        player = max(
+            trust_fragile_players,
+            key=lambda card: (safe_float(card.get("projected")), -safe_float(card.get("salary"))),
+        )
+        return f"{player['name']} has to prove the trust-fragile value role is real"
     if high_bust_players:
         player = max(high_bust_players, key=lambda card: safe_float(card.get("bust_pct")))
         return (
             f"{player['name']} has to dodge the {safe_float(player.get('bust_pct')):.1f}% bust path"
         )
-    if bridge_players:
-        player = max(
-            bridge_players,
-            key=lambda card: (safe_float(card.get("bust_pct")), -safe_float(card.get("salary"))),
-        )
-        return f"{player['name']} keeps the cheap catalyst minutes"
     if stack_team_max >= 3 or stack_game_max >= 4:
         return "The stack environment stays competitive"
     if conflict_count > 0:
@@ -190,8 +215,9 @@ def derive_lineup_intelligence(
     team_counts = Counter(str(player.get("team", "")) for player in players if str(player.get("team", "")).strip())
     game_counts = Counter(str(player.get("game_key", "")) for player in players if str(player.get("game_key", "")).strip())
 
-    cheap_players = [player for player in players if safe_float(player.get("salary")) <= 4500.0]
-    bridge_players = [player for player in players if safe_float(player.get("salary")) <= 4000.0]
+    unsupported_cheap_players = [player for player in players if is_unsupported_cheap_value(player)]
+    unsupported_core_players = [player for player in players if is_unsupported_cheap_core(player)]
+    trust_fragile_players = [player for player in players if participation_state(player) == "warn"]
     catalyst_count = sum(1 for player in players if str(player.get("role")) == "catalyst")
     anchor_count = sum(1 for player in players if str(player.get("role")) == "anchor")
     elite_anchor_count = sum(
@@ -218,6 +244,8 @@ def derive_lineup_intelligence(
         if players
         else 0.0
     )
+    trust_penalty_total = sum(trust_penalty(player) for player in players)
+    trust_fragile_names = [str(player.get("name", "")).strip() for player in trust_fragile_players if str(player.get("name", "")).strip()]
 
     lane_support = lane_support_score(lane_multipliers)
     lane_agreement = lane_agreement_score(lane_multipliers)
@@ -244,8 +272,9 @@ def derive_lineup_intelligence(
         + (max(stack_team_max - 1, 0) * 1.50)
         - (avg_bust_pct * 0.90)
         - (high_bust_count * 5.0)
-        - (len(cheap_players) * 2.50)
-        - (len(bridge_players) * 3.50)
+        - (len(unsupported_cheap_players) * 4.00)
+        - (len(unsupported_core_players) * 5.50)
+        - (trust_penalty_total * 1.25)
         - (conflict_count * 8.0)
     )
     confidence_score = int(round(clamp(confidence_score, 0.0, 100.0)))
@@ -254,24 +283,26 @@ def derive_lineup_intelligence(
         18.0
         + (avg_bust_pct * 1.30)
         + (max(max_bust_pct - 10.0, 0.0) * 1.25)
-        + (len(cheap_players) * 5.0)
-        + (len(bridge_players) * 4.0)
+        + (len(unsupported_cheap_players) * 7.0)
+        + (len(unsupported_core_players) * 6.0)
         + (high_bust_count * 7.0)
         + (max(catalyst_count - 2, 0) * 4.0)
         + (max(stack_team_max - 2, 0) * 3.0)
         + (max(stack_game_max - 2, 0) * 2.0)
         + (conflict_count * 10.0)
+        + (trust_penalty_total * 2.0)
         - (elite_anchor_count * 2.0)
     )
     fragility_score = int(round(clamp(fragility_score, 0.0, 100.0)))
 
     swap_sensitivity_score = (
-        (len(bridge_players) * 4.0)
-        + (len(cheap_players) * 2.0)
+        (len(unsupported_core_players) * 5.0)
+        + (len(unsupported_cheap_players) * 4.0)
         + (high_bust_count * 4.0)
         + (max(stack_game_max - 2, 0) * 2.0)
         + (max(catalyst_count - 2, 0) * 4.0)
         + (conflict_count * 6.0)
+        + (trust_penalty_total * 1.5)
         + (5.0 if max_bust_pct >= 20.0 else 0.0)
     )
 
@@ -290,7 +321,7 @@ def derive_lineup_intelligence(
         driver_boost_mean=driver_boost_mean,
     )
     weakest_assumption = weakest_assumption_label(
-        bridge_players=bridge_players,
+        trust_fragile_players=unsupported_core_players or unsupported_cheap_players,
         high_bust_players=high_bust_players,
         stack_team_max=stack_team_max,
         stack_game_max=stack_game_max,
@@ -304,14 +335,19 @@ def derive_lineup_intelligence(
         "strongest_signal": strongest_signal,
         "weakest_assumption": weakest_assumption,
         "swap_sensitivity": swap_sensitivity_label(swap_sensitivity_score),
+        "ghost_warn_count": len(trust_fragile_players),
+        "ghost_core_count": len(unsupported_core_players),
+        "trust_penalty_total": trust_penalty_total,
+        "trust_fragile_names": trust_fragile_names,
         "components": {
             "lane_support": round(lane_support, 3),
             "lane_agreement": round(lane_agreement, 3),
             "bass_mean": round(bass_mean, 3),
             "rhythm_mean": round(rhythm_mean, 3),
             "conflict_count": conflict_count,
-            "cheap_value_count": len(cheap_players),
-            "value_bridge_count": len(bridge_players),
+            "unsupported_cheap_value_count": len(unsupported_cheap_players),
+            "unsupported_cheap_core_count": len(unsupported_core_players),
+            "trust_fragile_count": len(trust_fragile_players),
             "catalyst_count": catalyst_count,
             "anchor_count": anchor_count,
             "elite_anchor_count": elite_anchor_count,
@@ -323,6 +359,7 @@ def derive_lineup_intelligence(
             "leverage_cluster_count": leverage_cluster_count,
             "avg_leverage": round(avg_leverage, 2),
             "driver_boost_mean": round(driver_boost_mean, 2),
+            "trust_penalty_total": trust_penalty_total,
             "swap_sensitivity_score": round(swap_sensitivity_score, 2),
         },
     }
@@ -354,10 +391,30 @@ def annotate_payload_lineups(payload: dict) -> dict:
                 "strongest_signal": intelligence["strongest_signal"],
                 "weakest_assumption": intelligence["weakest_assumption"],
                 "swap_sensitivity": intelligence["swap_sensitivity"],
+                "ghostWarnCount": intelligence["ghost_warn_count"],
+                "ghostCoreCount": intelligence["ghost_core_count"],
+                "trustPenaltyTotal": intelligence["trust_penalty_total"],
+                "trustFragileNames": intelligence["trust_fragile_names"],
+                "primaryForcedTrustFragile": bool(updated.get("primaryForcedTrustFragile", False)),
+                "ghost_warn_count": intelligence["ghost_warn_count"],
+                "ghost_core_count": intelligence["ghost_core_count"],
+                "trust_penalty_total": intelligence["trust_penalty_total"],
+                "trust_fragile_names": intelligence["trust_fragile_names"],
+                "primary_forced_trust_fragile": bool(updated.get("primary_forced_trust_fragile", False)),
             }
         )
         annotated.append(updated)
 
     payload["lineups"] = annotated
-    payload["lineup_intelligence_version"] = 1
+    payload["lineup_intelligence_version"] = 2
+    warned_core_names = set()
+    for lineup in annotated:
+        if safe_int(lineup.get("ghostCoreCount")) > 0:
+            for name in lineup.get("trustFragileNames", []) or []:
+                warned_core_names.add(str(name).strip())
+    payload["ghostPlayerWarnCount"] = int(
+        sum(1 for card in payload.get("player_cards", []) or [] if participation_state(card) == "warn")
+    )
+    payload["ghostPlayerCoreShellCount"] = int(sum(1 for lineup in annotated if safe_int(lineup.get("ghostCoreCount")) > 0))
+    payload["singleSourceCheapValueCoreCount"] = int(len([name for name in warned_core_names if name]))
     return payload

@@ -155,6 +155,117 @@ def json_ready(value: object) -> object:
     return value
 
 
+def parse_participation_trust(value: object) -> dict:
+    if isinstance(value, dict):
+        return dict(value)
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def refresh_participation_trust(trust: dict, now_utc: datetime) -> dict:
+    updated = dict(trust or {})
+    history = list(updated.get("stateHistory", []) or [])
+    official = dict(updated.get("officialEvidence") or {})
+    snapshots = []
+    for snapshot in official.get("snapshots", []) or []:
+        item = dict(snapshot)
+        fetched_at = parse_timestamp(item.get("fetchedAt")) or parse_timestamp(item.get("asOf"))
+        stale_after = safe_int(item.get("staleAfterMinutes"), 60)
+        is_stale = False
+        if fetched_at:
+            is_stale = (now_utc - fetched_at).total_seconds() > (stale_after * 60)
+        rank = str(item.get("rank", "missing")).strip() or "missing"
+        effective_rank = rank
+        if is_stale:
+            if rank == "hard_contradiction":
+                effective_rank = "strong_confirmation"
+            elif rank == "strong_confirmation":
+                effective_rank = "soft_confirmation"
+            elif rank == "soft_confirmation":
+                effective_rank = "missing"
+        item["stale"] = is_stale
+        item["effectiveRank"] = effective_rank
+        snapshots.append(item)
+    official["snapshots"] = snapshots
+    updated["officialEvidence"] = official
+
+    active_conflict = any(
+        str(snapshot.get("status", "")).strip().lower() == "conflict"
+        and str(snapshot.get("effectiveRank", "")).strip() in {"hard_contradiction", "strong_confirmation"}
+        for snapshot in snapshots
+    )
+    active_confirmation = any(
+        str(snapshot.get("status", "")).strip().lower() == "confirm"
+        and str(snapshot.get("effectiveRank", "")).strip() in {"strong_confirmation", "soft_confirmation"}
+        for snapshot in snapshots
+    )
+    context = dict(updated.get("contextEvidence") or {})
+    role = dict(updated.get("roleEvidence") or {})
+    current_state = str(updated.get("currentState") or updated.get("gateStatus") or "pass").strip().lower() or "pass"
+    new_state = current_state
+    reason = str(updated.get("transitionReason") or "refresh").strip() or "refresh"
+
+    if active_conflict:
+        new_state = "exclude"
+        reason = "official_participation_conflict"
+    elif current_state == "warn" and active_confirmation:
+        new_state = "pass"
+        reason = "official_confirmation_refresh"
+    elif current_state == "pass" and safe_float(context.get("contextConsistencyScore")) < 0.55 and safe_float(role.get("avgL5Minutes")) < 14.0:
+        new_state = "warn"
+        reason = "freshness_decay_warn"
+
+    updated["currentState"] = new_state
+    updated["gateStatus"] = new_state
+    updated["trustFragile"] = new_state == "warn"
+    updated["updatedAt"] = now_utc.isoformat().replace("+00:00", "Z")
+    updated["transitionReason"] = reason
+    if not history:
+        history.append(
+            {
+                "state": str(updated.get("initialState") or current_state),
+                "reason": str(updated.get("gateReason") or "initial_state"),
+                "updatedAt": str(updated.get("updatedAt") or now_utc.isoformat().replace("+00:00", "Z")),
+            }
+        )
+    if not history or history[-1].get("state") != new_state or history[-1].get("reason") != reason:
+        history.append(
+            {
+                "state": new_state,
+                "reason": reason,
+                "updatedAt": now_utc.isoformat().replace("+00:00", "Z"),
+            }
+        )
+    updated["stateHistory"] = history[-8:]
+    return updated
+
+
+def refresh_payload_participation(payload: dict, now_utc: datetime) -> dict:
+    refreshed = deepcopy(payload)
+    cards = []
+    for card in refreshed.get("player_cards", []) or []:
+        updated_card = dict(card)
+        trust = parse_participation_trust(card.get("participationTrust"))
+        if trust:
+            refreshed_trust = refresh_participation_trust(trust, now_utc)
+            updated_card["participationTrust"] = refreshed_trust
+            updated_card["trustFragile"] = refreshed_trust.get("currentState") == "warn"
+            updated_card["trust_fragile"] = updated_card["trustFragile"]
+            updated_card["trustPenaltyPoints"] = 2 if updated_card["trustFragile"] else safe_int(card.get("trustPenaltyPoints", 0))
+            updated_card["trustPenaltyReasons"] = list(refreshed_trust.get("gateSubreasons", []) or [])
+            updated_card["trust_penalty_points"] = updated_card["trustPenaltyPoints"]
+            updated_card["trust_penalty_reasons"] = list(updated_card["trustPenaltyReasons"])
+        cards.append(updated_card)
+    refreshed["player_cards"] = cards
+    return annotate_payload_lineups(refreshed)
+
+
 def load_artifact(path: Path) -> dict:
     payload = json.loads(path.read_text())
     if any("confidence_score" not in (lineup or {}) for lineup in payload.get("lineups", []) or []):
@@ -825,7 +936,7 @@ def generate_late_swap_report(
     now_utc: datetime,
     lineup_indices: Optional[Sequence[int]] = None,
 ) -> dict:
-    payload = deepcopy(payload)
+    payload = refresh_payload_participation(deepcopy(payload), now_utc)
     if any("confidence_score" not in (lineup or {}) for lineup in payload.get("lineups", []) or []):
         payload = annotate_payload_lineups(payload)
 
@@ -920,12 +1031,30 @@ def build_late_swap_recommendations_payload(report: dict) -> dict:
 
 
 def build_prelock_watch_payload(report: dict) -> dict:
+    player_lookup: Dict[str, dict] = {}
+    for entry in report.get("reports", []) or []:
+        for player in (entry.get("inventory", {}) or {}).get("payload", {}).get("player_cards", []) or []:
+            name = str(player.get("name", "")).strip()
+            if name:
+                player_lookup[name] = dict(player)
     lineups = []
     for entry in report.get("reports", []) or []:
         lineup = dict(entry.get("lineup") or {})
         inventory = dict(entry.get("inventory") or {})
         slots = inventory.get("slots", []) or []
         unlocked_slots = inventory.get("unlocked_slots", []) or []
+        trust_fragile_values = []
+        for name in lineup.get("trustFragileNames", []) or lineup.get("trust_fragile_names", []) or []:
+            card = dict(player_lookup.get(str(name).strip(), {}))
+            trust = parse_participation_trust(card.get("participationTrust"))
+            trust_fragile_values.append(
+                {
+                    "name": str(name).strip(),
+                    "currentState": str(trust.get("currentState") or trust.get("gateStatus") or "warn"),
+                    "transitionReason": str(trust.get("transitionReason", "")).strip(),
+                    "tags": ["trust_fragile_value"],
+                }
+            )
         latest_window = max(
             (safe_int(slot.get("minutesToLock"), default=0) for slot in unlocked_slots if slot.get("minutesToLock") is not None),
             default=0,
@@ -942,6 +1071,8 @@ def build_prelock_watch_payload(report: dict) -> dict:
                 "unlockedCount": len(unlocked_slots),
                 "lateWindowCount": sum(1 for slot in slots if safe_int(slot.get("minutesToLock"), default=0) >= 30),
                 "latestOpenWindowMinutes": latest_window,
+                "trustFragileValues": trust_fragile_values,
+                "tags": ["trust_fragile_value"] if trust_fragile_values else [],
                 "recommendations": dict(entry.get("recommendations") or {}),
             }
         )

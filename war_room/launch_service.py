@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import statistics
 import subprocess
 import threading
 import unicodedata
@@ -61,6 +62,19 @@ BRIDGE_COLUMNS = [
     "StatusFallbackFlag",
     "AdmissionReason",
     "ExclusionReason",
+    "GateStatus",
+    "GateReason",
+    "TrustScore",
+    "TrustFragile",
+    "ContextConsistencyScore",
+    "RecentMinutesSampleCount",
+    "AvgL5Minutes",
+    "AvgL10Minutes",
+    "DaysSinceLastGame",
+    "HasInjuryBoost",
+    "HasLineStarRow",
+    "HasOfficialConflict",
+    "ParticipationTrust",
     "Game",
     "PPG",
     "L10_FPTS",
@@ -70,6 +84,39 @@ BRIDGE_COLUMNS = [
 ]
 LAUNCH_STATUS_NAME = "launch_status.json"
 LAUNCH_PROVENANCE_NAME = "launch_provenance.json"
+PARTICIPATION_TRUST_OVERRIDES = "participation_trust_overrides.json"
+OFFICIAL_SOURCE_SPECS = {
+    "nba_injury_report": {
+        "label": "NBA injury report",
+        "url": "https://www.nba.com/news/category/injury-report",
+        "rank": "hard_contradiction",
+        "staleAfterMinutes": 90,
+    },
+    "nba_transactions": {
+        "label": "NBA transactions",
+        "url": "https://www.nba.com/players/transactions",
+        "rank": "hard_contradiction",
+        "staleAfterMinutes": 1440,
+    },
+    "gleague_news": {
+        "label": "NBA G League assignments",
+        "url": "https://gleague.nba.com/news",
+        "rank": "hard_contradiction",
+        "staleAfterMinutes": 1440,
+    },
+    "nba_lineups": {
+        "label": "NBA lineups",
+        "url": "https://www.nba.com/lineups",
+        "rank": "soft_confirmation",
+        "staleAfterMinutes": 30,
+    },
+}
+OFFICIAL_RANK_ORDER = {
+    "hard_contradiction": 3,
+    "strong_confirmation": 2,
+    "soft_confirmation": 1,
+    "missing": 0,
+}
 PHASE_LABELS = {
     "discover": "Discover live slate",
     "bridge": "Build active-player bridge",
@@ -110,6 +157,19 @@ def safe_float(value: object, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def safe_bool(value: object, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if not text:
+        return default
+    return text in {"1", "true", "yes", "y"}
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
 
 
 def normalize_name(name: str) -> str:
@@ -155,6 +215,18 @@ def fetch_json(url: str) -> dict:
     )
     with urllib.request.urlopen(req, timeout=20) as response:
         return json.loads(response.read())
+
+
+def fetch_text(url: str) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as response:
+        return response.read().decode("utf-8", errors="ignore")
 
 
 def sha256_path(path: Path) -> str:
@@ -236,6 +308,10 @@ def write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def compact_json(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
 def read_json(path: Path) -> Optional[dict]:
     if not path.exists():
         return None
@@ -243,6 +319,19 @@ def read_json(path: Path) -> Optional[dict]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def parse_json_object(value: object) -> dict:
+    if isinstance(value, dict):
+        return dict(value)
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
 
 
 def source_mix_payload(counts: Counter, allowed: Sequence[str], denominator: int) -> dict:
@@ -267,6 +356,26 @@ def summarize_filtered_examples(filtered_rows: Sequence[dict], *, limit_per_reas
         if label and len(grouped[reason]) < limit_per_reason:
             grouped[reason].append(label)
     return grouped
+
+
+def _table_columns(db_path: Path, table_name: str) -> Tuple[str, ...]:
+    if not db_path.exists():
+        return tuple()
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    except Exception:
+        return tuple()
+    return tuple(str(row[1]) for row in rows if len(row) > 1 and row[1])
+
+
+def pac_data_date_column(db_path: Path) -> str:
+    cols = set(_table_columns(db_path, "pac_data"))
+    if "period_date" in cols:
+        return "period_date"
+    if "game_date" in cols:
+        return "game_date"
+    return "game_date"
 
 
 @dataclass
@@ -663,6 +772,576 @@ class LaunchService:
         self._launches: Dict[str, dict] = {}
         self._lock = threading.Lock()
 
+    def _load_participation_overrides(self) -> dict:
+        path = self.settings.data_root / PARTICIPATION_TRUST_OVERRIDES
+        payload = read_json(path) or {}
+        manual_allow = {
+            normalize_name(item)
+            for item in payload.get("manualAllow", []) or []
+            if str(item).strip()
+        }
+        force_allow_conflict = {
+            normalize_name(item)
+            for item in payload.get("forceAllowOfficialConflict", []) or []
+            if str(item).strip()
+        }
+        return {
+            "path": str(path),
+            "manualAllow": manual_allow,
+            "forceAllowOfficialConflict": force_allow_conflict,
+        }
+
+    def _fetch_official_source_health(self) -> dict:
+        results = []
+        for key, spec in OFFICIAL_SOURCE_SPECS.items():
+            fetched_at = utc_now_iso()
+            try:
+                text = fetch_text(spec["url"])
+                normalized = re.sub(r"\s+", " ", text).lower()
+                status = "available" if len(normalized) >= 200 else "missing"
+                detail = "fetched" if status == "available" else "empty response"
+            except Exception as exc:
+                normalized = ""
+                status = "error"
+                detail = str(exc)
+            results.append(
+                {
+                    "source": key,
+                    "label": spec["label"],
+                    "url": spec["url"],
+                    "rank": spec["rank"],
+                    "status": status,
+                    "detail": detail,
+                    "fetchedAt": fetched_at,
+                    "staleAfterMinutes": safe_int(spec.get("staleAfterMinutes"), 60),
+                    "contentBytes": len(normalized),
+                }
+            )
+        available = sum(1 for item in results if item["status"] == "available")
+        return {
+            "generatedAt": utc_now_iso(),
+            "sources": results,
+            "availableCount": available,
+            "missingCount": sum(1 for item in results if item["status"] == "missing"),
+            "errorCount": sum(1 for item in results if item["status"] == "error"),
+            "allUnavailable": available == 0,
+        }
+
+    def _load_recent_role_evidence(self, players: Sequence[dict], reference_date: date) -> Dict[str, dict]:
+        db_path = self.settings.backtest_db_path
+        result: Dict[str, dict] = {}
+        if not db_path.exists():
+            return result
+
+        try:
+            with sqlite3.connect(str(db_path)) as conn:
+                order_col = pac_data_date_column(db_path)
+                for player in players:
+                    name = str(player.get("name", "")).strip()
+                    norm = normalize_name(name)
+                    if not norm:
+                        continue
+                    rows = conn.execute(
+                        f"""
+                        SELECT minutes, game_date, actual_fp
+                        FROM pac_data
+                        WHERE LOWER(TRIM(player_name)) = ?
+                          AND minutes IS NOT NULL
+                        ORDER BY {order_col} DESC
+                        LIMIT 10
+                        """,
+                        (norm,),
+                    ).fetchall()
+                    minutes = [safe_float(row[0]) for row in rows if row and row[0] is not None]
+                    l5 = minutes[:5]
+                    l10 = minutes[:10]
+                    last_date = str(rows[0][1]) if rows and rows[0][1] else ""
+                    if not last_date:
+                        fallback = conn.execute(
+                            """
+                            SELECT period_date
+                            FROM backtest
+                            WHERE LOWER(TRIM(name)) = ?
+                              AND actual_fp IS NOT NULL AND actual_fp > 0
+                              AND period_date IS NOT NULL
+                            ORDER BY period_date DESC
+                            LIMIT 1
+                            """,
+                            (norm,),
+                        ).fetchone()
+                        last_date = str(fallback[0]) if fallback and fallback[0] else ""
+                    days_since = None
+                    if last_date:
+                        try:
+                            days_since = int((reference_date - datetime.fromisoformat(last_date.replace("Z", "")).date()).days)
+                        except Exception:
+                            days_since = None
+                    result[norm] = {
+                        "hasRecentGameLog": bool(rows) or days_since is not None,
+                        "daysSinceLastGame": days_since,
+                        "recentMinutesSampleCount": len(l5),
+                        "avgL5Minutes": round(sum(l5) / len(l5), 2) if l5 else None,
+                        "avgL10Minutes": round(sum(l10) / len(l10), 2) if l10 else None,
+                    }
+        except Exception:
+            return {}
+        return result
+
+    def _load_cascade_support(
+        self,
+        players: Sequence[dict],
+        hard_out_players: Sequence[dict],
+    ) -> Dict[str, dict]:
+        db_path = self.settings.backtest_db_path
+        result: Dict[str, dict] = {}
+        if not db_path.exists():
+            return result
+
+        try:
+            with sqlite3.connect(str(db_path)) as conn:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "injury_cascade" not in tables:
+                    return result
+                injured = [str(player.get("name", "")).strip() for player in hard_out_players if str(player.get("name", "")).strip()]
+                if not injured:
+                    return result
+                by_name = {normalize_name(str(player.get("name", ""))): dict(player) for player in players}
+                for injured_name in injured:
+                    rows = conn.execute(
+                        """
+                        SELECT teammate, team, boost, absence_games
+                        FROM injury_cascade
+                        WHERE LOWER(star) = LOWER(?)
+                          AND absence_games >= 3
+                        ORDER BY boost DESC
+                        """,
+                        (injured_name,),
+                    ).fetchall()
+                    for teammate, team, boost, games in rows:
+                        norm = normalize_name(teammate)
+                        player = by_name.get(norm)
+                        if not player:
+                            continue
+                        confidence = min(safe_float(games) / 10.0, 1.0)
+                        scaled_boost = round(safe_float(boost) * confidence * 0.15, 2)
+                        current = result.setdefault(
+                            norm,
+                            {
+                                "hasInjuryBoost": False,
+                                "cascadeBoost": 0.0,
+                                "triggerPlayers": [],
+                            },
+                        )
+                        if scaled_boost > current["cascadeBoost"]:
+                            current["cascadeBoost"] = scaled_boost
+                        current["hasInjuryBoost"] = current["hasInjuryBoost"] or scaled_boost > 0
+                        if injured_name not in current["triggerPlayers"]:
+                            current["triggerPlayers"].append(injured_name)
+        except Exception:
+            return {}
+        return result
+
+    def _age_official_snapshot(self, snapshot: dict, now_utc: datetime) -> dict:
+        updated = dict(snapshot)
+        fetched_at = parse_timestamp(updated.get("fetchedAt")) or parse_timestamp(updated.get("asOf"))
+        stale_after = safe_int(updated.get("staleAfterMinutes"), 60)
+        is_stale = False
+        if fetched_at:
+            is_stale = (now_utc - fetched_at).total_seconds() > (stale_after * 60)
+        rank = str(updated.get("rank", "missing")).strip() or "missing"
+        effective_rank = rank
+        if is_stale:
+            if rank == "hard_contradiction":
+                effective_rank = "strong_confirmation"
+            elif rank == "strong_confirmation":
+                effective_rank = "soft_confirmation"
+            elif rank == "soft_confirmation":
+                effective_rank = "missing"
+        updated["stale"] = is_stale
+        updated["effectiveRank"] = effective_rank
+        return updated
+
+    def _transition_participation_state(
+        self,
+        trust: dict,
+        new_state: str,
+        reason: str,
+        now_utc: datetime,
+    ) -> dict:
+        updated = dict(trust)
+        current = str(updated.get("currentState") or updated.get("gateStatus") or "pass").strip() or "pass"
+        history = list(updated.get("stateHistory", []) or [])
+        if not history:
+            history.append(
+                {
+                    "state": str(updated.get("initialState") or current),
+                    "reason": str(updated.get("gateReason") or "initial_state"),
+                    "updatedAt": str(updated.get("updatedAt") or now_utc.isoformat().replace("+00:00", "Z")),
+                }
+            )
+        if current != new_state or str(updated.get("transitionReason", "")).strip() != reason:
+            history.append(
+                {
+                    "state": new_state,
+                    "reason": reason,
+                    "updatedAt": now_utc.isoformat().replace("+00:00", "Z"),
+                }
+            )
+        updated["currentState"] = new_state
+        updated["gateStatus"] = new_state
+        updated["transitionReason"] = reason
+        updated["updatedAt"] = now_utc.isoformat().replace("+00:00", "Z")
+        updated["stateHistory"] = history[-8:]
+        updated["trustFragile"] = new_state == "warn"
+        return updated
+
+    def _refresh_participation_trust(self, trust: dict, *, now_utc: Optional[datetime] = None) -> dict:
+        now_utc = now_utc or datetime.now(timezone.utc)
+        updated = dict(trust or {})
+        official = dict(updated.get("officialEvidence") or {})
+        snapshots = [self._age_official_snapshot(snapshot, now_utc) for snapshot in official.get("snapshots", []) or []]
+        official["snapshots"] = snapshots
+        updated["officialEvidence"] = official
+
+        active_conflict = any(
+            str(snapshot.get("status", "")).strip().lower() == "conflict"
+            and str(snapshot.get("effectiveRank", "")).strip() in {"hard_contradiction", "strong_confirmation"}
+            for snapshot in snapshots
+        )
+        active_confirmation = any(
+            str(snapshot.get("status", "")).strip().lower() == "confirm"
+            and str(snapshot.get("effectiveRank", "")).strip() in {"strong_confirmation", "soft_confirmation"}
+            for snapshot in snapshots
+        )
+        context = dict(updated.get("contextEvidence") or {})
+        role = dict(updated.get("roleEvidence") or {})
+        gate_reason = str(updated.get("gateReason") or "normal").strip() or "normal"
+        current_state = str(updated.get("currentState") or updated.get("gateStatus") or "pass").strip() or "pass"
+        if active_conflict:
+            return self._transition_participation_state(
+                updated,
+                "exclude",
+                "official_participation_conflict",
+                now_utc,
+            )
+        weak_context = safe_float(context.get("contextConsistencyScore")) < 0.55
+        thin_minutes = safe_float(role.get("avgL5Minutes"), 0.0) < 14.0
+        if current_state == "warn" and active_confirmation:
+            return self._transition_participation_state(updated, "pass", "official_confirmation_refresh", now_utc)
+        if current_state == "pass" and weak_context and thin_minutes and gate_reason != "official_participation_conflict":
+            return self._transition_participation_state(updated, "warn", "freshness_decay_warn", now_utc)
+        if current_state not in {"pass", "warn", "exclude"}:
+            current_state = "pass"
+        updated["currentState"] = current_state
+        updated["gateStatus"] = current_state
+        updated["updatedAt"] = now_utc.isoformat().replace("+00:00", "Z")
+        updated["trustFragile"] = current_state == "warn"
+        return updated
+
+    def _summarize_participation_trust(self, bridge: dict, research_payload: Optional[dict] = None) -> dict:
+        counts = dict(bridge.get("participationTrustSummary", {}) or {})
+        summary = {
+            "ghostPlayerExcludedCount": safe_int(counts.get("ghostPlayerExcludedCount")),
+            "ghostPlayerWarnCount": safe_int(counts.get("ghostPlayerWarnCount")),
+            "singleSourceCheapValueCount": safe_int(counts.get("singleSourceCheapValueCount")),
+            "singleSourceCheapValueCoreCount": 0,
+            "ghostPlayerCoreShellCount": 0,
+        }
+        if not research_payload:
+            return summary
+        lineups = list(research_payload.get("lineups", []) or [])
+        warned_core_names = set()
+        shell_count = 0
+        for lineup in lineups:
+            ghost_core_count = safe_int(lineup.get("ghostCoreCount") or lineup.get("ghost_core_count"))
+            if ghost_core_count > 0:
+                shell_count += 1
+            for name in lineup.get("trustFragileNames", []) or lineup.get("trust_fragile_names", []) or []:
+                name_text = str(name).strip()
+                if name_text:
+                    warned_core_names.add(name_text)
+        summary["singleSourceCheapValueCoreCount"] = len(warned_core_names)
+        summary["ghostPlayerCoreShellCount"] = shell_count
+        return summary
+
+    def _source_health_shadow(self, bridge: dict) -> dict:
+        metrics = []
+        for provenance_path in sorted(self.settings.runs_root.glob("*/launch_provenance.json"))[-10:]:
+            payload = read_json(provenance_path)
+            if not payload:
+                continue
+            bridge_metrics = dict(payload.get("bridgeMetrics") or {})
+            if not bridge_metrics:
+                continue
+            metrics.append(bridge_metrics)
+        if len(metrics) < 3:
+            return {"historySampleCount": len(metrics), "status": "insufficient_history", "anomalies": []}
+
+        anomalies = []
+        projection_values = [safe_float(item.get("projectionCoveragePct")) for item in metrics]
+        ownership_values = [safe_float(item.get("ownershipCoveragePct")) for item in metrics]
+        row_values = [safe_float(item.get("rowCount")) for item in metrics]
+
+        current_projection = safe_float(bridge.get("projectionCoveragePct"))
+        current_ownership = safe_float(bridge.get("ownershipCoveragePct"))
+        current_rows = safe_float(bridge.get("rowCount"))
+
+        if current_projection < statistics.median(projection_values) - 15.0:
+            anomalies.append("projection_coverage_drift")
+        if current_ownership < statistics.median(ownership_values) - 20.0:
+            anomalies.append("ownership_coverage_drift")
+        if current_rows < statistics.median(row_values) * 0.8:
+            anomalies.append("active_player_volume_drift")
+
+        return {
+            "historySampleCount": len(metrics),
+            "status": "anomaly" if anomalies else "healthy",
+            "anomalies": anomalies,
+        }
+
+    def _player_official_snapshots(
+        self,
+        candidate: LaunchCandidate,
+        overlay: dict,
+        name: str,
+        team: str,
+        official_source_health: dict,
+    ) -> dict:
+        sources = (
+            overlay.get("official_participation")
+            or candidate.dk_state.get("official_participation")
+            or {}
+        )
+        norm = normalize_name(name)
+        raw = {}
+        if isinstance(sources, dict):
+            raw = (
+                sources.get((norm, team))
+                or sources.get(norm)
+                or sources.get(name)
+                or {}
+            )
+        snapshots = raw if isinstance(raw, list) else raw.get("snapshots", []) if isinstance(raw, dict) else []
+        normalized_snapshots = []
+        for snapshot in snapshots or []:
+            item = dict(snapshot)
+            source = str(item.get("source", "")).strip()
+            spec = OFFICIAL_SOURCE_SPECS.get(source, {})
+            item.setdefault("rank", spec.get("rank", "soft_confirmation"))
+            item.setdefault("fetchedAt", item.get("asOf") or utc_now_iso())
+            item.setdefault("staleAfterMinutes", spec.get("staleAfterMinutes", 60))
+            normalized_snapshots.append(item)
+        return {
+            "snapshots": normalized_snapshots,
+            "missingSources": [
+                item["source"]
+                for item in official_source_health.get("sources", []) or []
+                if item.get("status") != "available"
+            ],
+            "sourceHealth": {
+                "availableCount": safe_int(official_source_health.get("availableCount")),
+                "missingCount": safe_int(official_source_health.get("missingCount")),
+                "errorCount": safe_int(official_source_health.get("errorCount")),
+                "allUnavailable": bool(official_source_health.get("allUnavailable")),
+            },
+        }
+
+    def _evaluate_player_participation_trust(
+        self,
+        *,
+        player: dict,
+        overlay_row: Optional[dict],
+        projected: float,
+        ownership: float,
+        projection_source: str,
+        ownership_source: str,
+        status_level: str,
+        role_evidence: dict,
+        cascade_support: dict,
+        teammate_hard_out_count: int,
+        official_data: dict,
+        overrides: dict,
+    ) -> dict:
+        name = str(player.get("name", "")).strip()
+        team = str(player.get("team", "")).strip().upper()
+        salary = safe_int(player.get("salary"))
+        norm = normalize_name(name)
+        has_linestar_row = bool(overlay_row)
+        days_since_last_game = role_evidence.get("daysSinceLastGame")
+        avg_l5_minutes = safe_float(role_evidence.get("avgL5Minutes"), 0.0)
+        avg_l10_minutes = safe_float(role_evidence.get("avgL10Minutes"), 0.0)
+        recent_minutes_sample_count = safe_int(role_evidence.get("recentMinutesSampleCount"))
+        has_recent_game_log = bool(role_evidence.get("hasRecentGameLog"))
+        has_injury_boost = bool(cascade_support.get("hasInjuryBoost")) or teammate_hard_out_count > 0
+        cascade_boost = safe_float(cascade_support.get("cascadeBoost"))
+        has_soft_status_flag = status_level == "SOFT"
+        has_recent_projection_support = projected > 0 and projection_source != "missing"
+        has_ownership_support = ownership > 0 and ownership_source == "linestar"
+        official_snapshots = list(official_data.get("snapshots", []) or [])
+        aged_snapshots = [
+            self._age_official_snapshot(snapshot, datetime.now(timezone.utc))
+            for snapshot in official_snapshots
+        ]
+        official_conflict = any(
+            str(snapshot.get("status", "")).strip().lower() == "conflict"
+            and str(snapshot.get("effectiveRank", "")).strip() in {"hard_contradiction", "strong_confirmation"}
+            for snapshot in aged_snapshots
+        )
+        official_confirmation = any(
+            str(snapshot.get("status", "")).strip().lower() == "confirm"
+            and str(snapshot.get("effectiveRank", "")).strip() in {"strong_confirmation", "soft_confirmation"}
+            for snapshot in aged_snapshots
+        )
+        official_missing = bool(official_data.get("sourceHealth", {}).get("allUnavailable")) or not aged_snapshots
+        manual_allow = norm in set(overrides.get("manualAllow", set()))
+        force_allow_official_conflict = norm in set(overrides.get("forceAllowOfficialConflict", set()))
+
+        same_team_absence_plausibility = 1.0 if has_injury_boost else 0.0
+        role_jump_explained = 1.0 if (has_injury_boost or avg_l5_minutes >= 16.0 or recent_minutes_sample_count >= 3) else 0.0
+        recent_minutes_plausibility = clamp(avg_l5_minutes / 24.0, 0.0, 1.0) if recent_minutes_sample_count else 0.0
+        projection_context_supported = 1.0 if (has_linestar_row or has_ownership_support or official_confirmation) else 0.0
+        context_consistency_score = round(
+            (0.35 * same_team_absence_plausibility)
+            + (0.30 * role_jump_explained)
+            + (0.20 * recent_minutes_plausibility)
+            + (0.15 * projection_context_supported),
+            2,
+        )
+
+        gate_subreasons: List[str] = []
+        gate_status = "pass"
+        gate_reason = "normal"
+        trust_score = 1.0
+        high_severity_override = False
+
+        suspicious_hard = (
+            salary <= 4000
+            and projected >= 15.0
+            and not has_linestar_row
+            and ((not has_recent_game_log) or (days_since_last_game is not None and safe_int(days_since_last_game) > 14))
+            and (recent_minutes_sample_count == 0 or avg_l5_minutes < 8.0)
+            and not has_injury_boost
+            and not has_soft_status_flag
+        )
+        suspicious_warn = (
+            salary <= 5000
+            and projected >= 12.0
+            and not has_linestar_row
+            and (
+                (not has_recent_game_log)
+                or (days_since_last_game is not None and safe_int(days_since_last_game) > 7)
+                or avg_l5_minutes < 14.0
+                or context_consistency_score < 0.55
+            )
+        )
+
+        if official_conflict:
+            if force_allow_official_conflict:
+                gate_status = "warn"
+                gate_reason = "official_participation_conflict"
+                gate_subreasons.append("force_allow_official_conflict")
+                high_severity_override = True
+                trust_score = 0.25
+            else:
+                gate_status = "exclude"
+                gate_reason = "official_participation_conflict"
+                gate_subreasons.append("official_conflict")
+                trust_score = 0.0
+        elif suspicious_hard and not manual_allow:
+            gate_status = "exclude"
+            gate_reason = "ghost_player_gate"
+            gate_subreasons.extend(
+                [
+                    "single_source_cheap_value",
+                    "thin_recent_minutes",
+                    "stale_participation_truth",
+                ]
+            )
+            trust_score = 0.0
+        elif suspicious_warn:
+            gate_status = "warn"
+            gate_reason = "ghost_player_warn"
+            trust_score = clamp(0.35 + context_consistency_score, 0.2, 0.85)
+            if not has_recent_game_log:
+                gate_subreasons.append("no_recent_game_log")
+            if avg_l5_minutes < 14.0:
+                gate_subreasons.append("thin_minutes")
+            if context_consistency_score < 0.55:
+                gate_subreasons.append("weak_context_consistency")
+        elif official_confirmation:
+            gate_status = "pass"
+            gate_reason = "official_confirmation"
+            trust_score = max(0.9, trust_score)
+        elif manual_allow:
+            gate_status = "pass"
+            gate_reason = "manual_allow"
+            gate_subreasons.append("manual_allow")
+            trust_score = max(0.85, trust_score)
+
+        if official_missing:
+            gate_subreasons.append("official_participation_missing")
+
+        current_time = utc_now_iso()
+        participation_trust = {
+            "gateStatus": gate_status,
+            "gateReason": gate_reason,
+            "gateSubreasons": list(dict.fromkeys(gate_subreasons)),
+            "trustScore": round(trust_score, 2),
+            "trustFragile": gate_status == "warn",
+            "initialState": gate_status,
+            "currentState": gate_status,
+            "transitionReason": "initial_classification",
+            "updatedAt": current_time,
+            "stateHistory": [
+                {
+                    "state": gate_status,
+                    "reason": gate_reason,
+                    "updatedAt": current_time,
+                }
+            ],
+            "sourceEvidence": {
+                "hasDKRow": True,
+                "hasLineStarRow": has_linestar_row,
+                "projectionSource": projection_source,
+                "ownershipSource": ownership_source,
+                "isSingleSourceProjection": projection_source == "dk",
+                "isSingleSourcePlayer": not has_linestar_row,
+                "isCheapValue": salary <= 4500,
+                "isVeryCheapValue": salary <= 3800,
+                "isCoreRiskByProjection": projected >= 18.0,
+            },
+            "roleEvidence": {
+                "hasRecentGameLog": has_recent_game_log,
+                "daysSinceLastGame": days_since_last_game,
+                "recentMinutesSampleCount": recent_minutes_sample_count,
+                "avgL5Minutes": role_evidence.get("avgL5Minutes"),
+                "avgL10Minutes": role_evidence.get("avgL10Minutes"),
+            },
+            "contextEvidence": {
+                "contextConsistencyScore": context_consistency_score,
+                "sameTeamInjurySupport": has_injury_boost,
+                "sameTeamHardOutCount": teammate_hard_out_count,
+                "roleJumpExplained": bool(role_jump_explained),
+                "projectionContextSupported": has_recent_projection_support and (has_ownership_support or has_linestar_row),
+                "cascadeBoost": cascade_boost,
+                "triggerPlayers": list(cascade_support.get("triggerPlayers", []) or []),
+            },
+            "officialEvidence": {
+                "snapshots": aged_snapshots,
+                "missingSources": list(official_data.get("missingSources", []) or []),
+                "sourceHealth": dict(official_data.get("sourceHealth") or {}),
+                "hasConflict": official_conflict,
+                "hasConfirmation": official_confirmation,
+                "missing": official_missing,
+            },
+            "overrideEvidence": {
+                "manualAllow": manual_allow,
+                "forceAllowOfficialConflict": force_allow_official_conflict,
+                "highSeverityOverride": high_severity_override,
+            },
+        }
+        return participation_trust
+
     def status(self) -> dict:
         with self._lock:
             active = [item for item in self._launches.values() if item.get("status") in {"discovered", "sources_ready", "bridge_built", "running"}]
@@ -858,6 +1537,7 @@ class LaunchService:
             self._persist_launch(launch, manifest)
 
             self._execute_front_door(run_dir, bridge["runBridgePath"], request.options, log_path)
+            refreshed_payload = self._refresh_research_payload_participation(run_dir, bridge)
             self._append_log(log_path, "[harmony] Harmony front door completed.")
             self._append_log(log_path, "[portfolio] Building portfolio view.")
             artifact_warnings = self._execute_portfolio(run_dir, log_path, candidate)
@@ -879,7 +1559,27 @@ class LaunchService:
                 quarantine_reasons=postrun_gate["reasonCodes"],
                 slate_path=str(bridge["runBridgePath"]),
             )
-            write_json(bridge_audit_path, self._build_bridge_audit(bridge, read_json(run_dir / "latest_research.json")))
+            launch = self._build_launch_record(
+                manifest,
+                status=status,
+                artifact_dir=run_dir,
+                draftgroup_id=candidate.draftgroup_id,
+                period_id=candidate.period_id,
+                slate_bucket=candidate.slate_bucket,
+                slate_date=candidate.slate_date.isoformat(),
+                warnings=postrun_gate["warnings"],
+                readiness=postrun_gate,
+                entry_safe=entry_safe,
+                error=None,
+                bridge_path=str(bridge["runBridgePath"]),
+                provenance_path=str(provenance_path),
+            )
+            self._persist_launch(launch, manifest)
+            compare_warnings = self._execute_run_compare(run_dir, log_path, candidate)
+            if compare_warnings:
+                postrun_gate["warnings"] = list(dict.fromkeys(list(postrun_gate.get("warnings", []) or []) + compare_warnings))
+            research_payload = refreshed_payload or read_json(run_dir / "latest_research.json")
+            write_json(bridge_audit_path, self._build_bridge_audit(bridge, research_payload))
             write_json(
                 provenance_path,
                 self._build_provenance(
@@ -948,12 +1648,17 @@ class LaunchService:
         projection_source_counts: Counter = Counter()
         ownership_source_counts: Counter = Counter()
         status_source_counts: Counter = Counter()
+        hard_out_players: List[dict] = []
 
+        overrides = self._load_participation_overrides()
+        official_source_health = self._fetch_official_source_health()
+        active_players = []
         for player in candidate.dk_state.get("players", []) or []:
             status_level, status_reason = dk_status_level(player)
             dk_status = str(player.get("status", "")).strip().upper()
             if status_level == "HARD":
                 hard_out_rows += 1
+                hard_out_players.append(dict(player))
                 filtered_out_players.append(
                     {
                         "name": player["name"],
@@ -968,6 +1673,24 @@ class LaunchService:
                     }
                 )
                 continue
+            active_players.append(dict(player))
+
+        role_evidence_by_name = self._load_recent_role_evidence(active_players, candidate.slate_date)
+        cascade_support_by_name = self._load_cascade_support(active_players, hard_out_players)
+        teammate_hard_out_counts = Counter(str(player.get("team", "")).strip().upper() for player in hard_out_players)
+        participation_summary = {
+            "ghostPlayerExcludedCount": 0,
+            "ghostPlayerWarnCount": 0,
+            "singleSourceCheapValueCount": 0,
+            "singleSourceCheapValueCoreCount": 0,
+            "officialMissingPlayerCount": 0,
+            "officialConflictPlayerCount": 0,
+            "trustTransitionLog": [],
+        }
+
+        for player in active_players:
+            status_level, status_reason = dk_status_level(player)
+            dk_status = str(player.get("status", "")).strip().upper()
             post_status_raw_count += 1
             overlay_row = overlay.get("players_by_key", {}).get((normalize_name(player["name"]), player["team"]))
             if not overlay_row:
@@ -995,7 +1718,55 @@ class LaunchService:
             status_source_counts[status_source] += 1
             if projection_source != "missing" and projected > 0:
                 projection_coverage_rows += 1
-            admission_reason = "soft_status_flag" if status_level == "SOFT" else "normal"
+            participation_trust = self._evaluate_player_participation_trust(
+                player=player,
+                overlay_row=overlay_row,
+                projected=projected,
+                ownership=ownership,
+                projection_source=projection_source,
+                ownership_source=ownership_source,
+                status_level=status_level,
+                role_evidence=role_evidence_by_name.get(normalize_name(player["name"]), {}),
+                cascade_support=cascade_support_by_name.get(normalize_name(player["name"]), {}),
+                teammate_hard_out_count=safe_int(teammate_hard_out_counts.get(player["team"], 0)),
+                official_data=self._player_official_snapshots(
+                    candidate,
+                    overlay,
+                    str(player["name"]),
+                    str(player["team"]),
+                    official_source_health,
+                ),
+                overrides=overrides,
+            )
+            participation_trust = self._refresh_participation_trust(participation_trust)
+            trust_state = str(participation_trust.get("currentState") or participation_trust.get("gateStatus") or "pass")
+            trust_reason = str(participation_trust.get("gateReason") or "normal")
+            trust_fragile = bool(participation_trust.get("trustFragile"))
+            source_evidence = dict(participation_trust.get("sourceEvidence") or {})
+            role_evidence = dict(participation_trust.get("roleEvidence") or {})
+            context_evidence = dict(participation_trust.get("contextEvidence") or {})
+            official_evidence = dict(participation_trust.get("officialEvidence") or {})
+            if source_evidence.get("isSingleSourcePlayer") and safe_int(player.get("salary")) <= 5000:
+                participation_summary["singleSourceCheapValueCount"] += 1
+            if official_evidence.get("missing"):
+                participation_summary["officialMissingPlayerCount"] += 1
+            if official_evidence.get("hasConflict"):
+                participation_summary["officialConflictPlayerCount"] += 1
+
+            if trust_state == "warn":
+                participation_summary["ghostPlayerWarnCount"] += 1
+                if source_evidence.get("isCheapValue") and source_evidence.get("isCoreRiskByProjection"):
+                    participation_summary["singleSourceCheapValueCoreCount"] += 1
+            if trust_state == "exclude":
+                participation_summary["ghostPlayerExcludedCount"] += 1
+                if source_evidence.get("isCheapValue") and source_evidence.get("isCoreRiskByProjection"):
+                    participation_summary["singleSourceCheapValueCoreCount"] += 1
+
+            admission_reason = (
+                "ghost_player_warn"
+                if trust_state == "warn"
+                else ("soft_status_flag" if status_level == "SOFT" else "normal")
+            )
             if projected <= 0 or floor <= 0 or ceiling <= 0:
                 zero_projection_rows += 1
                 filtered_out_players.append(
@@ -1014,6 +1785,28 @@ class LaunchService:
                         "admissionReason": admission_reason,
                         "exclusionReason": "zero_projection",
                         "reason": "zero_projection",
+                        "participationTrust": participation_trust,
+                    }
+                )
+                continue
+            if trust_state == "exclude":
+                filtered_out_players.append(
+                    {
+                        "name": player["name"],
+                        "team": player["team"],
+                        "status": dk_status or "NONE",
+                        "statusLevel": status_level,
+                        "statusReason": status_reason,
+                        "projectionSource": projection_source,
+                        "ownershipSource": ownership_source,
+                        "statusSource": status_source,
+                        "projectionFallbackFlag": projection_source == "fallback",
+                        "ownershipMissingFlag": ownership_source == "none",
+                        "statusFallbackFlag": status_source == "fallback",
+                        "admissionReason": admission_reason,
+                        "exclusionReason": trust_reason,
+                        "reason": trust_reason,
+                        "participationTrust": participation_trust,
                     }
                 )
                 continue
@@ -1039,6 +1832,19 @@ class LaunchService:
                 "StatusFallbackFlag": status_source == "fallback",
                 "AdmissionReason": admission_reason,
                 "ExclusionReason": "",
+                "GateStatus": trust_state,
+                "GateReason": trust_reason,
+                "TrustScore": round(safe_float(participation_trust.get("trustScore"), 1.0), 2),
+                "TrustFragile": trust_fragile,
+                "ContextConsistencyScore": safe_float(context_evidence.get("contextConsistencyScore")),
+                "RecentMinutesSampleCount": safe_int(role_evidence.get("recentMinutesSampleCount")),
+                "AvgL5Minutes": role_evidence.get("avgL5Minutes"),
+                "AvgL10Minutes": role_evidence.get("avgL10Minutes"),
+                "DaysSinceLastGame": role_evidence.get("daysSinceLastGame"),
+                "HasInjuryBoost": safe_bool(context_evidence.get("sameTeamInjurySupport")),
+                "HasLineStarRow": safe_bool(source_evidence.get("hasLineStarRow")),
+                "HasOfficialConflict": safe_bool(official_evidence.get("hasConflict")),
+                "ParticipationTrust": compact_json(participation_trust),
                 "Game": str((overlay_row or {}).get("game") or player.get("game") or "").strip(),
                 "PPG": ppg,
                 "L10_FPTS": ppg,
@@ -1060,6 +1866,8 @@ class LaunchService:
         bridge_hash = sha256_path(run_bridge_path)
         if not overlay.get("matched"):
             warnings.append("LineStar overlay unavailable; DK projection fallback in use.")
+        if official_source_health.get("allUnavailable"):
+            warnings.append("Official participation corroboration unavailable; trust layer is running without fresh official confirmation.")
         projection_source_mix = source_mix_payload(
             projection_source_counts,
             ("linestar", "dk", "fallback", "missing"),
@@ -1095,6 +1903,15 @@ class LaunchService:
             "ownershipSourceMix": ownership_source_mix,
             "statusSourceMix": status_source_mix,
             "fallbackProjectionPct": projection_source_mix["fallback"]["pct"],
+            "participationTrustSummary": participation_summary,
+            "officialEvidenceFetchSummary": official_source_health,
+            "sourceHealthShadow": self._source_health_shadow(
+                {
+                    "projectionCoveragePct": round((projection_coverage_rows / max(post_status_raw_count, 1)) * 100.0, 1),
+                    "ownershipCoveragePct": round((int(ownership_source_counts.get("linestar", 0)) / max(post_status_raw_count, 1)) * 100.0, 1),
+                    "rowCount": len(rows),
+                }
+            ),
             "warnings": warnings,
         }
 
@@ -1214,7 +2031,12 @@ class LaunchService:
                 details=entry_check["details"],
             )
         )
-        return self._attach_signal_quality(self._finalize_gate(checks), bridge, overlay)
+        return self._attach_signal_quality(
+            self._finalize_gate(checks),
+            bridge,
+            overlay,
+            read_json(run_dir / "latest_research.json"),
+        )
 
     def _validate_entry_ready(self, run_dir: Path, dk_state: dict) -> dict:
         payload = json.loads((run_dir / "latest_research.json").read_text(encoding="utf-8"))
@@ -1315,39 +2137,43 @@ class LaunchService:
         self._append_subprocess_log(log_path, "portfolio_view", completed)
         if completed.returncode != 0:
             raise LaunchServiceError("Portfolio view generation failed.")
-        warnings: List[str] = []
+        return []
 
+    def _execute_run_compare(self, run_dir: Path, log_path: Path, candidate: LaunchCandidate) -> List[str]:
+        python_bin = self._python_bin()
+        artifact_path = run_dir / "latest_research.json"
         compare_artifact = self._find_compare_artifact(
             current_run_dir=run_dir,
             draftgroup_id=candidate.draftgroup_id,
             slate_bucket=candidate.slate_bucket,
             slate_date=candidate.slate_date.isoformat(),
         )
-        if compare_artifact:
-            compare_cmd = [
-                python_bin,
-                str(self.settings.project_root / "scripts" / "portfolio_view.py"),
-                str(artifact_path),
-                "--compare",
-                str(compare_artifact),
-                "--title",
-                "Run Compare",
-                "--output",
-                str(run_dir / "run_compare.md"),
-                "--json-output",
-                str(run_dir / "run_compare.json"),
-            ]
-            compare_completed = subprocess.run(
-                compare_cmd,
-                cwd=str(self.settings.project_root),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self._append_subprocess_log(log_path, "run_compare", compare_completed)
-            if compare_completed.returncode != 0:
-                warnings.append("Run compare artifact generation failed.")
-        return warnings
+        if not compare_artifact:
+            return []
+        compare_cmd = [
+            python_bin,
+            str(self.settings.project_root / "scripts" / "portfolio_view.py"),
+            str(artifact_path),
+            "--compare",
+            str(compare_artifact),
+            "--title",
+            "Run Compare",
+            "--output",
+            str(run_dir / "run_compare.md"),
+            "--json-output",
+            str(run_dir / "run_compare.json"),
+        ]
+        compare_completed = subprocess.run(
+            compare_cmd,
+            cwd=str(self.settings.project_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self._append_subprocess_log(log_path, "run_compare", compare_completed)
+        if compare_completed.returncode != 0:
+            return ["Run compare artifact generation failed."]
+        return []
 
     def _execute_supporting_artifacts(
         self,
@@ -1413,6 +2239,74 @@ class LaunchService:
         if late_swap_completed.returncode != 0:
             warnings.append("Late-swap artifact generation failed.")
         return warnings
+
+    def _refresh_research_payload_participation(self, run_dir: Path, bridge: dict) -> Optional[dict]:
+        artifact_path = run_dir / "latest_research.json"
+        payload = read_json(artifact_path)
+        if not payload:
+            return None
+
+        bridge_by_key = {}
+        bridge_by_name = {}
+        for row in bridge.get("rows", []) or []:
+            name = str(row.get("Name", "")).strip()
+            team = str(row.get("Team", "")).strip().upper()
+            if not name:
+                continue
+            trust = parse_json_object(row.get("ParticipationTrust"))
+            if not trust:
+                continue
+            bridge_by_key[(normalize_name(name), team)] = trust
+            bridge_by_name[normalize_name(name)] = trust
+
+        transition_log = list((bridge.get("participationTrustSummary") or {}).get("trustTransitionLog", []) or [])
+        refreshed_cards = []
+        for card in payload.get("player_cards", []) or []:
+            updated_card = dict(card)
+            name = str(card.get("name", "")).strip()
+            team = str(card.get("team", "")).strip().upper()
+            trust = bridge_by_key.get((normalize_name(name), team)) or bridge_by_name.get(normalize_name(name)) or {}
+            if trust:
+                refreshed = self._refresh_participation_trust(trust)
+                if refreshed.get("currentState") != trust.get("currentState"):
+                    transition_log.append(
+                        {
+                            "name": name,
+                            "team": team,
+                            "from": trust.get("currentState"),
+                            "to": refreshed.get("currentState"),
+                            "reason": refreshed.get("transitionReason"),
+                            "updatedAt": refreshed.get("updatedAt"),
+                        }
+                    )
+                reasons = list(refreshed.get("gateSubreasons", []) or [])
+                if str(refreshed.get("gateReason", "")) == "ghost_player_warn" and "ghost_player_warn" not in reasons:
+                    reasons.insert(0, "ghost_player_warn")
+                updated_card["participationTrust"] = refreshed
+                updated_card["trustFragile"] = refreshed.get("currentState") == "warn"
+                updated_card["trustPenaltyPoints"] = 2 if refreshed.get("currentState") == "warn" else 0
+                updated_card["trustPenaltyReasons"] = reasons
+                updated_card["trust_fragile"] = updated_card["trustFragile"]
+                updated_card["trust_penalty_points"] = updated_card["trustPenaltyPoints"]
+                updated_card["trust_penalty_reasons"] = list(updated_card["trustPenaltyReasons"])
+            refreshed_cards.append(updated_card)
+        payload["player_cards"] = refreshed_cards
+
+        trust_summary = self._summarize_participation_trust(bridge, payload)
+        bridge_summary = dict(bridge.get("participationTrustSummary") or {})
+        bridge_summary["trustTransitionLog"] = transition_log
+        bridge["participationTrustSummary"] = bridge_summary
+
+        payload["participationTrustSummary"] = trust_summary
+        payload["officialEvidenceFetchSummary"] = dict(bridge.get("officialEvidenceFetchSummary") or {})
+        payload["sourceHealthShadow"] = dict(bridge.get("sourceHealthShadow") or {})
+        payload["ghostPlayerExcludedCount"] = trust_summary["ghostPlayerExcludedCount"]
+        payload["ghostPlayerWarnCount"] = trust_summary["ghostPlayerWarnCount"]
+        payload["singleSourceCheapValueCount"] = trust_summary["singleSourceCheapValueCount"]
+        payload["singleSourceCheapValueCoreCount"] = trust_summary["singleSourceCheapValueCoreCount"]
+        payload["ghostPlayerCoreShellCount"] = trust_summary["ghostPlayerCoreShellCount"]
+        write_json(artifact_path, payload)
+        return payload
 
     def _find_compare_artifact(
         self,
@@ -1485,7 +2379,12 @@ class LaunchService:
                 "ownershipSourceMix": bridge.get("ownershipSourceMix"),
                 "statusSourceMix": bridge.get("statusSourceMix"),
                 "fallbackProjectionPct": bridge.get("fallbackProjectionPct"),
+                "participationTrustSummary": bridge.get("participationTrustSummary"),
+                "sourceHealthShadow": bridge.get("sourceHealthShadow"),
             },
+            "participationTrustSummary": bridge.get("participationTrustSummary"),
+            "trustTransitionLog": list((bridge.get("participationTrustSummary") or {}).get("trustTransitionLog", []) or []),
+            "officialEvidenceFetchSummary": bridge.get("officialEvidenceFetchSummary"),
             "bridgeWarnings": bridge["warnings"],
             "artifactWarnings": list(artifact_warnings or []),
             "readiness": readiness,
@@ -1709,11 +2608,14 @@ class LaunchService:
         )
         return check.model_dump(mode="json")
 
-    def _derive_signal_quality(self, bridge: dict, overlay: dict) -> dict:
+    def _derive_signal_quality(self, bridge: dict, overlay: dict, research_payload: Optional[dict] = None) -> dict:
         projection_coverage = safe_float(bridge.get("projectionCoveragePct"))
         ownership_coverage = safe_float(bridge.get("ownershipCoveragePct"))
         fallback_projection_pct = safe_float(bridge.get("fallbackProjectionPct"))
         zero_projection_filtered_pct_raw = safe_float(bridge.get("zeroProjectionFilteredPctRaw"))
+        official_summary = dict(bridge.get("officialEvidenceFetchSummary") or {})
+        source_health_shadow = dict(bridge.get("sourceHealthShadow") or {})
+        trust_summary = self._summarize_participation_trust(bridge, research_payload)
 
         reasons: List[str] = []
         if not overlay.get("matched"):
@@ -1732,6 +2634,12 @@ class LaunchService:
             reasons.append(f"zero-projection rows filtered ({zero_projection_filtered_pct_raw:.1f}%)")
         elif zero_projection_filtered_pct_raw > 2.0:
             reasons.append(f"projection cleanup needed ({zero_projection_filtered_pct_raw:.1f}%)")
+        if official_summary.get("allUnavailable"):
+            reasons.append("official participation corroboration unavailable")
+        elif safe_int(official_summary.get("errorCount")) > 0:
+            reasons.append("official participation corroboration partially unavailable")
+        if (source_health_shadow.get("anomalies") or []):
+            reasons.append(f"source drift detected ({', '.join(source_health_shadow['anomalies'][:2])})")
 
         if (
             projection_coverage >= 85.0
@@ -1758,11 +2666,57 @@ class LaunchService:
             banner_reasons = ", ".join(reasons[:2]) if reasons else "coverage is degraded"
             run_quality_banner = f"Signal quality degraded: {banner_reasons}."
 
+        lineups = list((research_payload or {}).get("lineups", []) or [])
+        primary_lineup = None
+        if lineups:
+            primary_lineup = max(
+                lineups,
+                key=lambda lineup: (
+                    safe_float(lineup.get("confidence_score")) - (safe_float(lineup.get("fragility_score")) * 0.35),
+                    safe_float(lineup.get("confidence_score")),
+                    -safe_float(lineup.get("fragility_score")),
+                    safe_float(lineup.get("p_gt_300")),
+                    safe_float(lineup.get("projected")),
+                ),
+            )
+        warned_in_primary = safe_int((primary_lineup or {}).get("ghostWarnCount") or (primary_lineup or {}).get("ghost_warn_count"))
+        if trust_summary["singleSourceCheapValueCoreCount"] >= 1:
+            signal_quality = "low"
+            run_quality_level = "degraded"
+            reasons.append("single-source cheap core value survived into final shells")
+            run_quality_banner = "Signal quality degraded: unsupported cheap value risk survived into final shells."
+        elif warned_in_primary >= 1:
+            signal_quality = "low"
+            run_quality_level = "degraded"
+            reasons.append("warned trust-fragile value survived in the primary shell")
+            run_quality_banner = "Signal quality degraded: primary shell depends on trust-fragile value."
+        elif trust_summary["ghostPlayerWarnCount"] >= 2 and trust_summary["ghostPlayerCoreShellCount"] >= 1:
+            if signal_quality == "high":
+                signal_quality = "medium"
+                run_quality_level = "caution"
+            else:
+                signal_quality = "low"
+                run_quality_level = "degraded"
+            reasons.append("multiple warned values survived into recommended shells")
+            run_quality_banner = run_quality_banner or "Signal quality caution: warned value exposure remains in final shells."
+
+        source_health_score = 100.0
+        source_health_score -= max(0.0, 85.0 - projection_coverage) * 0.30
+        source_health_score -= max(0.0, 50.0 - ownership_coverage) * 0.35
+        source_health_score -= trust_summary["ghostPlayerExcludedCount"] * 2.0
+        source_health_score -= trust_summary["ghostPlayerWarnCount"] * 4.0
+        source_health_score -= trust_summary["singleSourceCheapValueCoreCount"] * 18.0
+        source_health_score -= trust_summary["ghostPlayerCoreShellCount"] * 12.0
+        if official_summary.get("allUnavailable"):
+            source_health_score -= 8.0
+        source_health_score -= len(source_health_shadow.get("anomalies", []) or []) * 4.0
+        source_health_score = round(clamp(source_health_score, 0.0, 100.0), 1)
+
         return {
             "signalQuality": signal_quality,
             "runQualityLevel": run_quality_level,
             "runQualityBanner": run_quality_banner,
-            "signalQualityReasons": reasons,
+            "signalQualityReasons": list(dict.fromkeys(reasons)),
             "projectionCoveragePct": projection_coverage,
             "ownershipCoveragePct": ownership_coverage,
             "zeroProjectionFilteredCount": safe_int(bridge.get("zeroProjectionFilteredCount")),
@@ -1772,11 +2726,17 @@ class LaunchService:
             "ownershipSourceMix": dict(bridge.get("ownershipSourceMix") or {}),
             "statusSourceMix": dict(bridge.get("statusSourceMix") or {}),
             "fallbackProjectionPct": fallback_projection_pct,
+            "ghostPlayerExcludedCount": trust_summary["ghostPlayerExcludedCount"],
+            "ghostPlayerWarnCount": trust_summary["ghostPlayerWarnCount"],
+            "singleSourceCheapValueCount": trust_summary["singleSourceCheapValueCount"],
+            "singleSourceCheapValueCoreCount": trust_summary["singleSourceCheapValueCoreCount"],
+            "ghostPlayerCoreShellCount": trust_summary["ghostPlayerCoreShellCount"],
+            "sourceHealthScore": source_health_score,
         }
 
-    def _attach_signal_quality(self, gate: dict, bridge: dict, overlay: dict) -> dict:
+    def _attach_signal_quality(self, gate: dict, bridge: dict, overlay: dict, research_payload: Optional[dict] = None) -> dict:
         merged = dict(gate)
-        merged.update(self._derive_signal_quality(bridge, overlay))
+        merged.update(self._derive_signal_quality(bridge, overlay, research_payload))
         return merged
 
     def _build_bridge_audit(self, bridge: dict, research_payload: Optional[dict] = None) -> dict:
@@ -1806,6 +2766,9 @@ class LaunchService:
             "projectionSourceMix": dict(bridge.get("projectionSourceMix") or {}),
             "ownershipSourceMix": dict(bridge.get("ownershipSourceMix") or {}),
             "statusSourceMix": dict(bridge.get("statusSourceMix") or {}),
+            "participationTrustSummary": dict(bridge.get("participationTrustSummary") or {}),
+            "officialEvidenceFetchSummary": dict(bridge.get("officialEvidenceFetchSummary") or {}),
+            "sourceHealthShadow": dict(bridge.get("sourceHealthShadow") or {}),
             "exampleFilteredPlayersByReason": filtered_examples,
         }
 

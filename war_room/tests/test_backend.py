@@ -292,9 +292,13 @@ class FakeLaunchService(LaunchService):
     def _execute_portfolio(self, run_dir: Path, log_path: Path, candidate: LaunchCandidate) -> List[str]:
         (run_dir / "portfolio_view.md").write_text("# Portfolio View\n", encoding="utf-8")
         (run_dir / "portfolio_view.json").write_text(json.dumps({"portfolio": "ok"}), encoding="utf-8")
+        self._append_log(log_path, "[fake-portfolio] portfolio_view generated")
+        return []
+
+    def _execute_run_compare(self, run_dir: Path, log_path: Path, candidate: LaunchCandidate) -> List[str]:
         (run_dir / "run_compare.md").write_text("# Run Compare\n", encoding="utf-8")
         (run_dir / "run_compare.json").write_text(json.dumps({"compare": "ok"}), encoding="utf-8")
-        self._append_log(log_path, "[fake-portfolio] portfolio_view generated")
+        self._append_log(log_path, "[fake-portfolio] run_compare generated")
         return []
 
     def _execute_supporting_artifacts(self, run_dir: Path, candidate: LaunchCandidate, log_path: Path) -> List[str]:
@@ -306,6 +310,18 @@ class FakeLaunchService(LaunchService):
         (run_dir / "late_swap_recommendations.json").write_text(json.dumps({"lineups": []}), encoding="utf-8")
         self._append_log(log_path, "[fake-portfolio] supporting artifacts generated")
         return []
+
+
+class OfflineLaunchService(LaunchService):
+    def _fetch_official_source_health(self) -> dict:
+        return {
+            "generatedAt": "2026-03-13T18:00:00Z",
+            "sources": [],
+            "availableCount": 0,
+            "missingCount": 0,
+            "errorCount": 0,
+            "allUnavailable": True,
+        }
 
 
 def write_latest_research(path: Path, confidence=(66, 70), fragility=(53, 65)) -> None:
@@ -575,6 +591,8 @@ class BackendScaffoldTests(unittest.TestCase):
             run = client.get(f"/api/v1/runs/{launch['id']}")
             self.assertEqual(run.status_code, 200)
             self.assertEqual(run.json()["data"]["run"]["status"], "completed_entry_safe")
+            self.assertEqual(run.json()["data"]["run"]["readiness"]["signalQuality"], "high")
+            self.assertIsNone(run.json()["data"]["run"]["readiness"]["runQualityBanner"])
 
     def test_launch_can_be_entry_safe_while_signal_quality_is_degraded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -605,6 +623,172 @@ class BackendScaffoldTests(unittest.TestCase):
             self.assertEqual(launch["readiness"]["signalQuality"], "low")
             self.assertEqual(launch["readiness"]["runQualityLevel"], "degraded")
             self.assertIn("Signal quality degraded", launch["readiness"]["runQualityBanner"])
+            run = client.get(f"/api/v1/runs/{launch['id']}")
+            self.assertEqual(run.status_code, 200)
+            self.assertEqual(run.json()["data"]["run"]["readiness"]["signalQuality"], "low")
+            self.assertIn("Signal quality degraded", run.json()["data"]["run"]["readiness"]["runQualityBanner"])
+
+    def test_bridge_hard_excludes_suspicious_single_source_cheap_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = make_settings(root)
+            registry = Registry(settings.db_path)
+            registry.initialize()
+            indexer = ArtifactIndexer(settings)
+            launch_service = OfflineLaunchService(
+                settings,
+                registry,
+                indexer,
+                slate_client=FakeSlateClient(status="thin_signal"),
+                background_launch=False,
+            )
+            candidate = LaunchCandidate(
+                draftgroup_id=143648,
+                period_id=2525,
+                label="Late Swap, Main",
+                slate_bucket="main",
+                game_count=2,
+                player_count=2,
+                start_time=datetime(2026, 3, 12, 0, 0, tzinfo=timezone.utc),
+                slate_date=datetime(2026, 3, 11, 19, 0, tzinfo=timezone.utc).date(),
+                dk_state={
+                    "draftgroup_id": 143648,
+                    "players": [
+                        {
+                            "name": "Ghost Punt",
+                            "team": "NOP",
+                            "position": "PG",
+                            "salary": 3800,
+                            "status": "NONE",
+                            "isDisabled": False,
+                            "draftAlerts": [],
+                            "projection": 20.0,
+                            "game": "NOP @ SAS",
+                        },
+                        {
+                            "name": "Stable Stud",
+                            "team": "SAS",
+                            "position": "C",
+                            "salary": 9800,
+                            "status": "NONE",
+                            "isDisabled": False,
+                            "draftAlerts": [],
+                            "projection": 46.0,
+                            "game": "NOP @ SAS",
+                        },
+                    ],
+                    "games": {"NOP @ SAS": {"name": "NOP @ SAS", "startTime": "2026-03-12T02:00:00Z"}},
+                    "game_count": 1,
+                    "player_count": 2,
+                    "slot_count": 8,
+                    "is_classic": True,
+                    "start_time": datetime(2026, 3, 12, 0, 0, tzinfo=timezone.utc),
+                    "fetched_at": "2026-03-11T23:30:00Z",
+                },
+                warnings=[],
+                issues=[],
+            )
+            overlay = {
+                "matched": False,
+                "period_id": 2525,
+                "period_name": "Mar 11, 2026",
+                "slate_name": "",
+                "fetched_at": "2026-03-11T23:31:00Z",
+                "players_by_key": {},
+                "players_by_name": {},
+                "ownership_by_salary_id": {},
+            }
+
+            bridge = launch_service._build_bridge(candidate, overlay, settings.runs_root / "ghost-gate-test")
+            excluded = {
+                str(item.get("name")): str(item.get("exclusionReason"))
+                for item in bridge.get("filteredOutPlayers", []) or []
+            }
+
+            self.assertEqual(excluded.get("Ghost Punt"), "ghost_player_gate")
+            self.assertGreaterEqual(bridge["participationTrustSummary"]["ghostPlayerExcludedCount"], 1)
+            self.assertEqual(bridge["rowCount"], 1)
+
+    def test_bridge_official_conflict_overrides_manual_allow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = make_settings(root)
+            registry = Registry(settings.db_path)
+            registry.initialize()
+            indexer = ArtifactIndexer(settings)
+            override_path = settings.data_root / "participation_trust_overrides.json"
+            override_path.parent.mkdir(parents=True, exist_ok=True)
+            override_path.write_text(json.dumps({"manualAllow": ["Ghost Punt"]}), encoding="utf-8")
+            launch_service = OfflineLaunchService(
+                settings,
+                registry,
+                indexer,
+                slate_client=FakeSlateClient(status="thin_signal"),
+                background_launch=False,
+            )
+            candidate = LaunchCandidate(
+                draftgroup_id=143648,
+                period_id=2525,
+                label="Late Swap, Main",
+                slate_bucket="main",
+                game_count=2,
+                player_count=1,
+                start_time=datetime(2026, 3, 12, 0, 0, tzinfo=timezone.utc),
+                slate_date=datetime(2026, 3, 11, 19, 0, tzinfo=timezone.utc).date(),
+                dk_state={
+                    "draftgroup_id": 143648,
+                    "players": [
+                        {
+                            "name": "Ghost Punt",
+                            "team": "NOP",
+                            "position": "PG",
+                            "salary": 3800,
+                            "status": "NONE",
+                            "isDisabled": False,
+                            "draftAlerts": [],
+                            "projection": 20.0,
+                            "game": "NOP @ SAS",
+                        }
+                    ],
+                    "games": {"NOP @ SAS": {"name": "NOP @ SAS", "startTime": "2026-03-12T02:00:00Z"}},
+                    "game_count": 1,
+                    "player_count": 1,
+                    "slot_count": 8,
+                    "is_classic": True,
+                    "start_time": datetime(2026, 3, 12, 0, 0, tzinfo=timezone.utc),
+                    "fetched_at": "2026-03-11T23:30:00Z",
+                    "official_participation": {
+                        "ghost punt": [
+                            {
+                                "source": "gleague_news",
+                                "status": "conflict",
+                                "detail": "Assigned to G League",
+                                "fetchedAt": "2026-03-11T22:45:00Z",
+                            }
+                        ]
+                    },
+                },
+                warnings=[],
+                issues=[],
+            )
+            overlay = {
+                "matched": False,
+                "period_id": 2525,
+                "period_name": "Mar 11, 2026",
+                "slate_name": "",
+                "fetched_at": "2026-03-11T23:31:00Z",
+                "players_by_key": {},
+                "players_by_name": {},
+                "ownership_by_salary_id": {},
+            }
+
+            bridge = launch_service._build_bridge(candidate, overlay, settings.runs_root / "official-conflict-test")
+            excluded = {
+                str(item.get("name")): str(item.get("exclusionReason"))
+                for item in bridge.get("filteredOutPlayers", []) or []
+            }
+
+            self.assertEqual(excluded.get("Ghost Punt"), "official_participation_conflict")
 
     def test_launch_quarantines_technically_completed_run_that_fails_entry_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

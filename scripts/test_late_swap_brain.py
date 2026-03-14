@@ -40,7 +40,36 @@ def sample_payload() -> dict:
             {"name": "Beta Big", "team": "BBB", "position": "C", "base_positions": ["C"], "salary": 6600, "projected": 34, "floor": 26, "ceiling": 45, "bust_pct": 10, "optimal_pct": 17, "leverage": 9, "proj_own": 15},
             {"name": "Gamma Guard", "team": "CCC", "position": "PG/SG", "base_positions": ["PG", "SG"], "salary": 5400, "projected": 28, "floor": 20, "ceiling": 40, "bust_pct": 15, "optimal_pct": 13, "leverage": 18, "proj_own": 9},
             {"name": "Gamma Wing", "team": "CCC", "position": "SF/PF", "base_positions": ["SF", "PF"], "salary": 5000, "projected": 27, "floor": 18, "ceiling": 38, "bust_pct": 16, "optimal_pct": 12, "leverage": 19, "proj_own": 8},
-            {"name": "Delta Value", "team": "DDD", "position": "PF/C", "base_positions": ["PF", "C"], "salary": 4200, "projected": 24, "floor": 14, "ceiling": 35, "bust_pct": 21, "optimal_pct": 11, "leverage": 8, "proj_own": 18},
+            {
+                "name": "Delta Value",
+                "team": "DDD",
+                "position": "PF/C",
+                "base_positions": ["PF", "C"],
+                "salary": 4200,
+                "projected": 24,
+                "floor": 14,
+                "ceiling": 35,
+                "bust_pct": 21,
+                "optimal_pct": 11,
+                "leverage": 8,
+                "proj_own": 18,
+                "participationTrust": {
+                    "gateStatus": "warn",
+                    "gateReason": "ghost_player_warn",
+                    "gateSubreasons": ["thin_minutes"],
+                    "initialState": "warn",
+                    "currentState": "warn",
+                    "transitionReason": "initial_classification",
+                    "updatedAt": "2026-03-07T00:00:00Z",
+                    "stateHistory": [{"state": "warn", "reason": "ghost_player_warn", "updatedAt": "2026-03-07T00:00:00Z"}],
+                    "roleEvidence": {"avgL5Minutes": 10.0},
+                    "contextEvidence": {"contextConsistencyScore": 0.42},
+                    "officialEvidence": {"snapshots": []},
+                },
+                "trustFragile": True,
+                "trustPenaltyPoints": 2,
+                "trustPenaltyReasons": ["ghost_player_warn"],
+            },
             {"name": "Late Safe", "team": "CCC", "position": "PG", "base_positions": ["PG"], "salary": 6900, "projected": 38, "floor": 31, "ceiling": 47, "bust_pct": 7, "optimal_pct": 19, "leverage": 11, "proj_own": 18},
             {"name": "Late Aggro", "team": "CCC", "position": "PG", "base_positions": ["PG"], "salary": 7000, "projected": 33, "floor": 22, "ceiling": 53, "bust_pct": 18, "optimal_pct": 21, "leverage": 24, "proj_own": 7},
             {"name": "Late Block", "team": "DDD", "position": "PG", "base_positions": ["PG"], "salary": 6800, "projected": 35, "floor": 29, "ceiling": 44, "bust_pct": 8, "optimal_pct": 20, "leverage": 10, "proj_own": 22},
@@ -200,6 +229,19 @@ class LateSwapBrainTests(unittest.TestCase):
         self.assertIn("lockWindow", slot)
         self.assertIn("recommendations", recommendations_payload["lineups"][0])
         self.assertIn("lateWindowCount", watch_payload["lineups"][0])
+
+    def test_prelock_watch_tags_trust_fragile_values(self) -> None:
+        report = generate_late_swap_report(
+            sample_payload(),
+            sample_dk_state(),
+            now_utc=datetime(2026, 3, 7, 0, 30, tzinfo=timezone.utc),
+            lineup_indices=[0],
+        )
+        watch_payload = build_prelock_watch_payload(report)
+        fragile = watch_payload["lineups"][0]["trustFragileValues"]
+
+        self.assertTrue(any(item["name"] == "Delta Value" for item in fragile))
+        self.assertEqual(watch_payload["lineups"][0]["tags"], ["trust_fragile_value"])
 
 
 if __name__ == "__main__":

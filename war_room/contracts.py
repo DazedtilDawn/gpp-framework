@@ -121,6 +121,7 @@ class RunRecord(BaseModel):
     slate_path: Optional[str] = Field(default=None, alias="slatePath")
     db_path: Optional[str] = Field(default=None, alias="dbPath")
     artifacts: RunArtifactsPresence
+    readiness: Optional["LaunchReadinessGate"] = None
     summary: RunSummary = Field(default_factory=RunSummary)
     issues: List[str] = Field(default_factory=list)
 
@@ -249,6 +250,12 @@ class LaunchReadinessGate(BaseModel):
     ownership_source_mix: Dict[str, Any] = Field(default_factory=dict, alias="ownershipSourceMix")
     status_source_mix: Dict[str, Any] = Field(default_factory=dict, alias="statusSourceMix")
     fallback_projection_pct: float = Field(default=0.0, alias="fallbackProjectionPct")
+    ghost_player_excluded_count: int = Field(default=0, alias="ghostPlayerExcludedCount")
+    ghost_player_warn_count: int = Field(default=0, alias="ghostPlayerWarnCount")
+    single_source_cheap_value_count: int = Field(default=0, alias="singleSourceCheapValueCount")
+    single_source_cheap_value_core_count: int = Field(default=0, alias="singleSourceCheapValueCoreCount")
+    ghost_player_core_shell_count: int = Field(default=0, alias="ghostPlayerCoreShellCount")
+    source_health_score: float = Field(default=100.0, alias="sourceHealthScore")
 
     model_config = {"populate_by_name": True}
 

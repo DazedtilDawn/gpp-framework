@@ -60,6 +60,24 @@ def normalize_name(name: str) -> str:
     return ''.join(c for c in nfkd if not unicodedata.combining(c))
 
 
+def safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        if value is None:
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_int(value: object, default: int = 0) -> int:
+    try:
+        if value is None:
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 
 BACKTEST_DB_ENV = "GPP_BACKTEST_DB"
 
@@ -472,6 +490,23 @@ def _source_value(value: object, default: str) -> str:
     return text or default
 
 
+def _parse_participation_trust(value: object) -> dict:
+    if isinstance(value, dict):
+        return dict(value)
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _trust_state(trust: dict) -> str:
+    return str(trust.get("currentState") or trust.get("gateStatus") or "pass").strip().lower() or "pass"
+
+
 def apply_trust_metadata(df: pd.DataFrame, *, gpp_mode: bool, trust_aware: bool) -> pd.DataFrame:
     out = df.copy()
     projection_sources = [
@@ -486,6 +521,10 @@ def apply_trust_metadata(df: pd.DataFrame, *, gpp_mode: bool, trust_aware: bool)
         _source_value(row.get("StatusSource"), "missing")
         for _, row in out.iterrows()
     ]
+    participation_trust = [
+        _parse_participation_trust(row.get("ParticipationTrust"))
+        for _, row in out.iterrows()
+    ]
     l5_minutes = out["L5_Minutes"].to_numpy(dtype=float) if "L5_Minutes" in out.columns else np.full(len(out), np.nan, dtype=float)
     status_level = out["StatusLevel"].astype(str).str.upper().to_numpy(dtype=str) if "StatusLevel" in out.columns else np.full(len(out), "", dtype=str)
     admission_reason = out["AdmissionReason"].astype(str).to_numpy(dtype=str) if "AdmissionReason" in out.columns else np.full(len(out), "normal", dtype=str)
@@ -496,9 +535,23 @@ def apply_trust_metadata(df: pd.DataFrame, *, gpp_mode: bool, trust_aware: bool)
     minutes_source: List[str] = []
     resolved_admission: List[str] = []
     adjusted_projection = base_adj.copy()
+    trust_fragile_flags: List[bool] = []
+    trust_states: List[str] = []
 
     for idx in range(len(out)):
         reasons: List[str] = []
+        canonical_trust = dict(participation_trust[idx] or {})
+        trust_state = _trust_state(canonical_trust)
+        trust_states.append(trust_state)
+        trust_fragile_flags.append(trust_state == "warn")
+        canonical_reason = str(canonical_trust.get("gateReason", "")).strip().lower()
+        if trust_state == "warn":
+            reasons.append("ghost_player_warn")
+            reasons.extend(
+                str(item).strip()
+                for item in canonical_trust.get("gateSubreasons", []) or []
+                if str(item).strip()
+            )
         if projection_sources[idx] == "fallback":
             reasons.append("fallback_projection")
         if gpp_mode and ownership_sources[idx] == "none":
@@ -510,21 +563,36 @@ def apply_trust_metadata(df: pd.DataFrame, *, gpp_mode: bool, trust_aware: bool)
         if status_level[idx] == "SOFT":
             reasons.append("soft_status_flag")
 
-        points = min(len(reasons), 3)
+        if trust_state == "warn":
+            points = max(2, min(len(reasons), 4))
+        else:
+            points = min(len(reasons), 3)
         trust_points.append(points)
-        trust_reasons.append(reasons)
+        trust_reasons.append(list(dict.fromkeys(reasons)))
         if trust_aware and points > 0:
             adjusted_projection[idx] = max(base_adj[idx] * (1.0 - (0.03 * points)), 0.1)
 
         current_admission = admission_reason[idx].strip().lower() or "normal"
-        if current_admission in {"soft_status_flag", "fallback_projection"}:
+        if trust_state == "warn":
+            resolved_admission.append("ghost_player_warn")
+        elif current_admission in {"soft_status_flag", "fallback_projection"}:
             resolved_admission.append(current_admission)
+        elif canonical_reason == "official_confirmation":
+            resolved_admission.append("official_confirmation")
         elif reasons:
             resolved_admission.append("trust_penalized")
         else:
             resolved_admission.append("normal")
 
+        canonical_trust["currentState"] = trust_state
+        canonical_trust["gateStatus"] = trust_state
+        canonical_trust["trustFragile"] = trust_state == "warn"
+        participation_trust[idx] = canonical_trust
+
     out["MinutesSource"] = minutes_source
+    out["ParticipationTrustObj"] = participation_trust
+    out["ParticipationTrustState"] = np.array(trust_states, dtype=str)
+    out["TrustFragile"] = np.array(trust_fragile_flags, dtype=bool)
     out["TrustPenaltyPoints"] = np.array(trust_points, dtype=int)
     out["TrustPenaltyReasons"] = trust_reasons
     out["AdmissionReason"] = resolved_admission
@@ -536,6 +604,17 @@ def apply_trust_metadata(df: pd.DataFrame, *, gpp_mode: bool, trust_aware: bool)
         "trustAware": bool(trust_aware),
         "gppMode": bool(gpp_mode),
         "penalizedPlayers": int(sum(1 for points in trust_points if points > 0)),
+        "ghostWarnPlayers": int(sum(1 for state in trust_states if state == "warn")),
+    }
+    single_source_cheap = 0
+    for idx, trust in enumerate(participation_trust):
+        source = dict(trust.get("sourceEvidence") or {})
+        if source.get("isSingleSourcePlayer") and safe_float(out.iloc[idx].get("Salary")) <= 5000:
+            single_source_cheap += 1
+    out.attrs["participation_trust_summary"] = {
+        "ghostPlayerExcludedCount": int(sum(1 for state in trust_states if state == "exclude")),
+        "ghostPlayerWarnCount": int(sum(1 for state in trust_states if state == "warn")),
+        "singleSourceCheapValueCount": int(single_source_cheap),
     }
     return out
 
@@ -2393,6 +2472,9 @@ def build_gpp_lineups(
     salaries = df["Salary"].to_numpy(dtype=float)
     projected = df["Projected"].to_numpy(dtype=float)
     leverage = df["Leverage"].to_numpy(dtype=float)
+    trust_penalty_points = df["TrustPenaltyPoints"].to_numpy(dtype=float) if "TrustPenaltyPoints" in df.columns else np.zeros(n_players, dtype=float)
+    trust_states = df["ParticipationTrustState"].astype(str).str.lower().to_numpy(dtype=str) if "ParticipationTrustState" in df.columns else np.full(n_players, "pass", dtype=str)
+    trust_fragile = df["TrustFragile"].to_numpy(dtype=bool) if "TrustFragile" in df.columns else np.zeros(n_players, dtype=bool)
     # V3: load composite column if available (computed in Phase 6 when --v3)
     v3_comp = df["V3_Composite"].to_numpy(dtype=float) if (use_v3 and "V3_Composite" in df.columns) else None
     optimal_pct = np.clip(df["OptimalPct"].to_numpy(dtype=float), 0.0, None)
@@ -2410,12 +2492,17 @@ def build_gpp_lineups(
         (hotcold_flag == "cold")
         & (df["HotCold_Pct"].to_numpy(dtype=float) <= -40.0)
     )
+    trust_exclude_mask = trust_states == "exclude"
+    if int(trust_exclude_mask.sum()) > 0:
+        dnp_mask = trust_exclude_mask.copy()
+    else:
+        dnp_mask = np.zeros(n_players, dtype=bool)
 
     # 1A: DNP Filter — hard exclude cold+cheap players (DNP/injury risk)
     # HotCold_Pct <= -40 AND salary <= $4000 → historically score 0.0 FP
     hotcold_pct_arr = df["HotCold_Pct"].to_numpy(dtype=float)
     # Fix 1.3: Removed salary gate — OUT players at any salary should be excluded
-    dnp_mask = (hotcold_pct_arr <= -40.0)
+    dnp_mask = dnp_mask | (hotcold_pct_arr <= -40.0)
     dnp_count = int(dnp_mask.sum())
     if dnp_count > 0:
         dnp_names = [str(names[i]) for i in range(n_players) if dnp_mask[i]]
@@ -2567,6 +2654,9 @@ def build_gpp_lineups(
         ceil_bonus = 1.0 + (0.15 * (cr_avg - 1.0))
         a_own = float(proj_own[lineup_arr].mean())
         l_sals = salaries[lineup_arr]
+        warn_mask = trust_states[lineup_arr] == "warn"
+        warned_names = [str(names[lineup_arr[j]]) for j in range(len(lineup_arr)) if warn_mask[j]]
+        cheap_core_mask = warn_mask & (l_sals <= 5000.0) & (projected[lineup_arr] >= 15.0)
         return {
             "lineup": lineup_tuple,
             "salary": int(round(salary_total)),
@@ -2590,6 +2680,11 @@ def build_gpp_lineups(
             "surprise_component": float(np.mean(surprise_score_arr[lineup_arr])) if surprise_score_arr is not None else 0.5,
             "stack_target_mult": stk_mult,
             "v3_composite_mean": float(v3_comp[lineup_arr].mean()) if (use_v3 and v3_comp is not None) else 1.0,
+            "ghost_warn_count": int(np.sum(warn_mask)),
+            "ghost_core_count": int(np.sum(cheap_core_mask)),
+            "trust_penalty_total": int(np.sum(trust_penalty_points[lineup_arr])),
+            "trust_fragile_names": warned_names,
+            "trust_fragile": bool(np.any(warn_mask)),
         }
 
     for _ in range(candidate_count):
@@ -2631,6 +2726,7 @@ def build_gpp_lineups(
 
     all_selected: List[Dict[str, object]] = list(prior_lineups or [])
     result_lineups: List[Dict[str, object]] = []
+    warned_shell_count = sum(1 for lineup in all_selected if safe_int(lineup.get("ghostWarnCount") or lineup.get("ghost_warn_count")) > 0)
 
     for arch in archetypes:
         # Filter candidates by archetype constraints
@@ -2650,6 +2746,8 @@ def build_gpp_lineups(
                 continue
             # 1C: Min Ownership Guarantee — lineup must have ≥1 player: own<5%, ceil>35
             if not c.get("has_leverage_play", True):
+                continue
+            if c.get("ghost_warn_count", 0) > 1:
                 continue
 
             # Score with archetype weights
@@ -2691,6 +2789,8 @@ def build_gpp_lineups(
                 _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
                 gpp_score *= max(_ultra, _breaker)  # best of, not compound
 
+            trust_mult = max(0.70, 1.0 - (0.035 * safe_float(c.get("trust_penalty_total"))))
+            gpp_score *= trust_mult
             arch_pool.append({**c, "gpp_score": float(gpp_score)})
 
         if (not arch_pool) and arch.name == "thick_middle":
@@ -2706,6 +2806,8 @@ def build_gpp_lineups(
                 if c["avg_own"] > arch.max_ownership_avg:
                     continue
                 if not c.get("has_leverage_play", True):
+                    continue
+                if c.get("ghost_warn_count", 0) > 1:
                     continue
 
                 lw = arch.leverage_weight
@@ -2738,6 +2840,8 @@ def build_gpp_lineups(
                     _breaker = 1.05 if c.get("has_slate_breaker", False) else 1.0
                     gpp_score *= max(_ultra, _breaker)
 
+                trust_mult = max(0.70, 1.0 - (0.035 * safe_float(c.get("trust_penalty_total"))))
+                gpp_score *= trust_mult
                 arch_pool.append({**c, "gpp_score": float(gpp_score)})
 
             print(f"  {arch.label}: strict=0 → fallback={len(arch_pool):,} candidates")
@@ -2755,6 +2859,8 @@ def build_gpp_lineups(
                     diverse = False
                     break
             if not diverse:
+                continue
+            if cand.get("ghost_warn_count", 0) >= 1 and warned_shell_count >= 1:
                 continue
 
             lineup_arr = np.array(cand["lineup"], dtype=int)
@@ -2775,9 +2881,21 @@ def build_gpp_lineups(
                 "stack": stack_summary(lineup_teams_out),
                 "slot_assignment": lineup_to_slot_assignment(cand["lineup"], cand["assignment"], names),
                 "archetype": arch.label,
+                "ghostWarnCount": int(cand.get("ghost_warn_count", 0)),
+                "ghostCoreCount": int(cand.get("ghost_core_count", 0)),
+                "trustPenaltyTotal": int(cand.get("trust_penalty_total", 0)),
+                "trustFragileNames": list(cand.get("trust_fragile_names", []) or []),
+                "primaryForcedTrustFragile": False,
+                "ghost_warn_count": int(cand.get("ghost_warn_count", 0)),
+                "ghost_core_count": int(cand.get("ghost_core_count", 0)),
+                "trust_penalty_total": int(cand.get("trust_penalty_total", 0)),
+                "trust_fragile_names": list(cand.get("trust_fragile_names", []) or []),
+                "primary_forced_trust_fragile": False,
             }
             all_selected.append(entry)
             result_lineups.append(entry)
+            if entry["ghostWarnCount"] > 0:
+                warned_shell_count += 1
             break  # One lineup per archetype
 
     print(f"Selected lineups after diversity filter: {len(result_lineups)}")
@@ -3295,6 +3413,8 @@ def save_artifacts(
         trust_reasons = r.get("TrustPenaltyReasons", [])
         if not isinstance(trust_reasons, list):
             trust_reasons = [str(trust_reasons)] if str(trust_reasons).strip() else []
+        participation_trust = dict(r.get("ParticipationTrustObj") or _parse_participation_trust(r.get("ParticipationTrust")))
+        trust_fragile = bool(r.get("TrustFragile", False))
         player_cards.append(
             {
                 "name": str(r["Name"]),
@@ -3335,8 +3455,13 @@ def save_artifacts(
                 "status": str(r.get("Status", "NONE")).strip().upper() or "NONE",
                 "status_level": str(r.get("StatusLevel", "")).strip().upper(),
                 "minutes_source": str(r.get("MinutesSource", "missing")).strip().lower() or "missing",
+                "participationTrust": participation_trust,
+                "trustFragile": trust_fragile,
+                "trustPenaltyPoints": int(r.get("TrustPenaltyPoints", 0) or 0),
+                "trustPenaltyReasons": [str(item) for item in trust_reasons if str(item).strip()],
                 "trust_penalty_points": int(r.get("TrustPenaltyPoints", 0) or 0),
                 "trust_penalty_reasons": [str(item) for item in trust_reasons if str(item).strip()],
+                "trust_fragile": trust_fragile,
                 "admission_reason": str(r.get("AdmissionReason", "normal")).strip().lower() or "normal",
                 "exclusion_reason": str(r.get("ExclusionReason", "")).strip().lower() or None,
             }
@@ -3363,8 +3488,12 @@ def save_artifacts(
         "v3_conflicts": list(conflict_logs or []),
         "field_filters": dict(df.attrs.get("field_filters") or {}),
         "trust_settings": dict(df.attrs.get("trust_settings") or {}),
+        "participationTrustSummary": dict(df.attrs.get("participation_trust_summary") or {}),
     }
     annotate_payload_lineups(payload)
+    payload["ghostPlayerWarnCount"] = safe_int(payload.get("participationTrustSummary", {}).get("ghostPlayerWarnCount"))
+    payload["ghostPlayerExcludedCount"] = safe_int(payload.get("participationTrustSummary", {}).get("ghostPlayerExcludedCount"))
+    payload["singleSourceCheapValueCount"] = safe_int(payload.get("participationTrustSummary", {}).get("singleSourceCheapValueCount"))
 
     with dated_path.open("w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
