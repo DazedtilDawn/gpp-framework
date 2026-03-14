@@ -14,6 +14,11 @@ from fabric_integration import (compute_game_script_multipliers, simulate_field_
                                  print_fabric_analysis, game_script_probabilities)
 from edge_narrative import (build_world_states, print_narrative_analysis,
                             save_narrative_to_memory)
+from lineup_intelligence import annotate_payload_lineups
+from ownership_calibration import (
+    apply_to_dataframe as apply_ownership_calibration,
+    load_model as load_ownership_model,
+)
 import json
 import re
 import sys
@@ -21,11 +26,15 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, date
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OWNERSHIP_MODEL = FRAMEWORK_ROOT / "data" / "stats" / "ownership_calibration.json"
 
 REQUIRED_COLUMNS = [
     "Name",
@@ -110,6 +119,56 @@ def resolve_backtest_db_path(csv_path: str, explicit_db_path: str = "") -> Path:
     return uniq[0] if uniq else get_backtest_db_path()
 
 
+@lru_cache(maxsize=32)
+def _table_columns(db_path: str, table_name: str) -> Tuple[str, ...]:
+    """Return SQLite table columns for lightweight schema compatibility checks."""
+    import sqlite3
+
+    path = Path(db_path).expanduser()
+    if not path.exists():
+        return tuple()
+
+    try:
+        with sqlite3.connect(str(path)) as conn:
+            rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    except Exception:
+        return tuple()
+
+    return tuple(str(row[1]) for row in rows if len(row) > 1 and row[1])
+
+
+def pac_data_date_column(db_path: Path) -> str:
+    """Use the best available PAC date column across restored DB variants."""
+    cols = set(_table_columns(str(db_path), "pac_data"))
+    if "period_date" in cols:
+        return "period_date"
+    if "game_date" in cols:
+        return "game_date"
+    return "game_date"
+
+
+def infer_slate_date(csv_path: str) -> Optional[date]:
+    """Infer a slate date from common restored filename patterns."""
+    text = str(csv_path or "")
+    for pattern in (r"(\d{4}-\d{2}-\d{2})", r"(\d{8})"):
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        raw = match.group(1)
+        try:
+            if "-" in raw:
+                return date.fromisoformat(raw)
+            return datetime.strptime(raw, "%Y%m%d").date()
+        except ValueError:
+            continue
+    return None
+
+
+def infer_slate_date_str(csv_path: str) -> Optional[str]:
+    slate_date = infer_slate_date(csv_path)
+    return slate_date.isoformat() if slate_date else None
+
+
 BASE_POSITIONS = {"PG", "SG", "SF", "PF", "C"}
 ROSTER_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
 SLOT_ELIGIBLE = {
@@ -162,7 +221,7 @@ class PositionAssigner:
         if len(key) > len(ROSTER_SLOTS):
             return None
 
-        ordered_players = sorted(key, key=lambda p: int(self.slot_masks[p]).bit_count())
+        ordered_players = sorted(key, key=lambda p: bin(int(self.slot_masks[p])).count('1'))
 
         # Fail fast on impossible player(s) with no available slots.
         if any(self.slot_masks[p] == 0 for p in ordered_players):
@@ -219,12 +278,22 @@ def parse_args() -> argparse.Namespace:
                         help="Comma-separated player names to hard-exclude before optimization")
     parser.add_argument("--db-path", type=str, default="",
                         help="Optional explicit backtest.db path override")
+    parser.add_argument("--ownership-calibration", action=argparse.BooleanOptionalAction, default=True,
+                        help="Apply historical projected-vs-actual ownership calibration before leverage scoring")
+    parser.add_argument("--ownership-model", type=str, default=str(DEFAULT_OWNERSHIP_MODEL),
+                        help="Path to ownership_calibration.json (default: framework data/stats)")
+    parser.add_argument("--artifact-dir", type=str, default="",
+                        help="Directory for JSON artifacts (default: framework data/artifacts)")
+    parser.add_argument("--skip-preflight", action="store_true", default=False,
+                        help="Skip roster refresh and slate coverage validation (useful for deterministic replay/benchmarks)")
     parser.add_argument("--v3-shadow", action=argparse.BooleanOptionalAction, default=True,
                         help="Enable v3 lane/conductor shadow scoring + story cards (non-blocking)")
     parser.add_argument("--v3", action="store_true", default=False,
                         help="Enable V3 Harmony Engine (four-voice multiplicative scoring, replaces v2 additive)")
     parser.add_argument("--fabric", action="store_true", default=False,
                         help="Enable Fabric of the Slate: game scripts + field construction analysis")
+    parser.add_argument("--trust-aware", action=argparse.BooleanOptionalAction, default=False,
+                        help="Soft-penalize weak source coverage and gate junk punts before lineup construction")
     return parser.parse_args()
 
 
@@ -389,6 +458,86 @@ def load_and_validate(csv_path: str) -> pd.DataFrame:
     df["Spread"] = spreads
 
     return df
+
+
+def _boolish(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    return text in {"1", "true", "yes", "y"}
+
+
+def _source_value(value: object, default: str) -> str:
+    text = str(value or "").strip().lower()
+    return text or default
+
+
+def apply_trust_metadata(df: pd.DataFrame, *, gpp_mode: bool, trust_aware: bool) -> pd.DataFrame:
+    out = df.copy()
+    projection_sources = [
+        _source_value(row.get("ProjectionSource"), "missing")
+        for _, row in out.iterrows()
+    ]
+    ownership_sources = [
+        _source_value(row.get("OwnershipSource"), "none")
+        for _, row in out.iterrows()
+    ]
+    status_sources = [
+        _source_value(row.get("StatusSource"), "missing")
+        for _, row in out.iterrows()
+    ]
+    l5_minutes = out["L5_Minutes"].to_numpy(dtype=float) if "L5_Minutes" in out.columns else np.full(len(out), np.nan, dtype=float)
+    status_level = out["StatusLevel"].astype(str).str.upper().to_numpy(dtype=str) if "StatusLevel" in out.columns else np.full(len(out), "", dtype=str)
+    admission_reason = out["AdmissionReason"].astype(str).to_numpy(dtype=str) if "AdmissionReason" in out.columns else np.full(len(out), "normal", dtype=str)
+    base_adj = np.clip(out["AdjProjected"].to_numpy(dtype=float), 0.1, None)
+
+    trust_points: List[int] = []
+    trust_reasons: List[List[str]] = []
+    minutes_source: List[str] = []
+    resolved_admission: List[str] = []
+    adjusted_projection = base_adj.copy()
+
+    for idx in range(len(out)):
+        reasons: List[str] = []
+        if projection_sources[idx] == "fallback":
+            reasons.append("fallback_projection")
+        if gpp_mode and ownership_sources[idx] == "none":
+            reasons.append("missing_ownership")
+        has_minutes = not np.isnan(l5_minutes[idx]) and l5_minutes[idx] > 0.0
+        minutes_source.append("db" if has_minutes else "missing")
+        if not has_minutes:
+            reasons.append("missing_minutes")
+        if status_level[idx] == "SOFT":
+            reasons.append("soft_status_flag")
+
+        points = min(len(reasons), 3)
+        trust_points.append(points)
+        trust_reasons.append(reasons)
+        if trust_aware and points > 0:
+            adjusted_projection[idx] = max(base_adj[idx] * (1.0 - (0.03 * points)), 0.1)
+
+        current_admission = admission_reason[idx].strip().lower() or "normal"
+        if current_admission in {"soft_status_flag", "fallback_projection"}:
+            resolved_admission.append(current_admission)
+        elif reasons:
+            resolved_admission.append("trust_penalized")
+        else:
+            resolved_admission.append("normal")
+
+    out["MinutesSource"] = minutes_source
+    out["TrustPenaltyPoints"] = np.array(trust_points, dtype=int)
+    out["TrustPenaltyReasons"] = trust_reasons
+    out["AdmissionReason"] = resolved_admission
+    out["AdjProjectedBase"] = base_adj
+    out["AdjProjectedTrust"] = adjusted_projection
+    if trust_aware:
+        out["AdjProjected"] = adjusted_projection
+    out.attrs["trust_settings"] = {
+        "trustAware": bool(trust_aware),
+        "gppMode": bool(gpp_mode),
+        "penalizedPlayers": int(sum(1 for points in trust_points if points > 0)),
+    }
+    return out
 
 
 def detect_slate_type(game_count: int) -> str:
@@ -638,14 +787,15 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
         return bonus, details
     
     try:
+        order_col = pac_data_date_column(db_path)
         db = sqlite3.connect(str(db_path))
         
         # Get rolling 5-game PAC stats per player (most recent data)
-        pac_rows = db.execute("""
+        pac_rows = db.execute(f"""
             WITH ranked AS (
                 SELECT player_name, game_date, pac_delta, fp_per_min, minutes,
                        season_avg_min, quality_flag, game_margin,
-                       ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY period_date DESC) as rn
+                       ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY {order_col} DESC) as rn
                 FROM pac_data
                 WHERE fp_per_min > 0 AND minutes > 0
             )
@@ -753,11 +903,12 @@ def compute_pac_edge(names: np.ndarray, teams: np.ndarray,
         from pathlib import Path
         db_path = get_backtest_db_path()
         if db_path.exists():
+            order_col = pac_data_date_column(db_path)
             db2 = sqlite3.connect(str(db_path))
-            recent = db2.execute("""
+            recent = db2.execute(f"""
                 WITH latest AS (
                     SELECT player_name, game_margin, minutes, season_avg_min,
-                           ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY period_date DESC) as rn
+                           ROW_NUMBER() OVER (PARTITION BY player_name ORDER BY {order_col} DESC) as rn
                     FROM pac_data WHERE minutes > 0
                 )
                 SELECT player_name, game_margin, minutes, season_avg_min
@@ -1461,10 +1612,11 @@ def run_team_dynamics_phase(df: pd.DataFrame, game_env: Dict, gpp_strength: floa
 
 
 def nearest_psd_correlation(corr: np.ndarray) -> np.ndarray:
-    sym = (corr + corr.T) / 2.0
+    sym = np.asarray((corr + corr.T) / 2.0, dtype=np.float64)
     eigvals, eigvecs = np.linalg.eigh(sym)
-    eigvals_clipped = np.clip(eigvals, 1e-8, None)
-    psd = (eigvecs * eigvals_clipped) @ eigvecs.T
+    eigvals_clipped = np.clip(np.real_if_close(eigvals), 1e-8, None)
+    # `np.dot` avoids noisy Accelerate matmul warnings on this Mac build.
+    psd = np.dot(eigvecs * eigvals_clipped, eigvecs.T)
     diag = np.sqrt(np.clip(np.diag(psd), 1e-12, None))
     psd = psd / np.outer(diag, diag)
     np.fill_diagonal(psd, 1.0)
@@ -1532,7 +1684,7 @@ def run_correlated_simulations(
     loc = np.log(adjusted_projection) - 0.5 * (shape**2)
 
     z = rng.standard_normal(size=(sims, len(df)))
-    correlated_normals = z @ chol.T
+    correlated_normals = np.dot(z, chol.T)
     outcomes = np.exp(loc + shape * correlated_normals)
 
     projected = np.clip(df["Projected"].to_numpy(dtype=float), 0.1, None)
@@ -1980,14 +2132,15 @@ def compute_l5_minutes(players: list, db_path: str) -> dict:
 
     try:
         conn = sqlite3.connect(str(db))
+        order_col = pac_data_date_column(db)
         for player in players:
             name = player.get("name", player) if isinstance(player, dict) else str(player)
             name_norm = name.strip().lower()
-            rows = conn.execute("""
+            rows = conn.execute(f"""
                 SELECT minutes FROM pac_data
                 WHERE LOWER(TRIM(player_name)) = ?
                   AND minutes IS NOT NULL
-                ORDER BY period_date DESC
+                ORDER BY {order_col} DESC
                 LIMIT 5
             """, (name_norm,)).fetchall()
             if rows and len(rows) >= 1:
@@ -2018,17 +2171,18 @@ def compute_days_since_last_game(players: list, db_path: str, reference_date: Op
 
     try:
         conn = sqlite3.connect(str(db))
+        order_col = pac_data_date_column(db)
         for player in players:
             name = player.get("name", player) if isinstance(player, dict) else str(player)
             name_norm = name.strip().lower()
 
             last_date = None
-            row = conn.execute("""
+            row = conn.execute(f"""
                 SELECT game_date FROM pac_data
                 WHERE LOWER(TRIM(player_name)) = ?
                   AND actual_fp IS NOT NULL AND actual_fp > 0
                   AND game_date IS NOT NULL
-                ORDER BY period_date DESC
+                ORDER BY {order_col} DESC
                 LIMIT 1
             """, (name_norm,)).fetchone()
             if row and row[0]:
@@ -2155,9 +2309,20 @@ def load_vegas_environment(db_path: str, slate_date: str = None) -> dict:
                         away_col if away_col else "NULL"]
 
         if slate_date and "period_date" in cols:
+            key_expr = key_col if key_col else "home_team || '@' || away_team"
             rows = conn.execute(
-                f"SELECT {', '.join(select_parts)} FROM game_environment "
-                f"WHERE period_date = ?",
+                f"""
+                WITH dated AS (
+                    SELECT {', '.join(select_parts)},
+                           ROW_NUMBER() OVER (
+                               PARTITION BY {key_expr}
+                               ORDER BY period_date DESC
+                           ) AS rn
+                    FROM game_environment
+                    WHERE period_date <= ?
+                )
+                SELECT * FROM dated WHERE rn = 1
+                """,
                 (slate_date,),
             ).fetchall()
         else:
@@ -2288,6 +2453,35 @@ def build_gpp_lineups(
             soft_names = [str(names[i]) for i in range(n_players) if recency_soft[i]]
             print(f"  ⚠️  Recency Risk: downweighting {soft_n} players (7–14 days): {', '.join(soft_names)}")
         dnp_mask = dnp_mask | recency_hard
+
+    l5_min = df["L5_Minutes"].to_numpy(dtype=float) if "L5_Minutes" in df.columns else np.full(n_players, np.nan, dtype=float)
+    cascade_bonus = df["CascadeBonus"].to_numpy(dtype=float) if "CascadeBonus" in df.columns else np.zeros(n_players, dtype=float)
+    missing_l5 = np.isnan(l5_min) | (l5_min <= 0.0)
+    no_upside_override = ~(
+        (optimal_pct >= 3.0)
+        | (cascade_bonus > 0.0)
+        | (ceiling_ratio >= 1.45)
+    )
+    junk_value_gate = (
+        (salaries <= 3500.0)
+        & (projected < 10.0)
+        & (proj_own <= 0.0)
+        & (missing_l5 | (l5_min < 8.0))
+        & (cascade_bonus <= 0.0)
+        & no_upside_override
+    )
+    junk_count = int(junk_value_gate.sum())
+    if junk_count > 0:
+        junk_names = [str(names[i]) for i in range(n_players) if junk_value_gate[i]]
+        print(f"  ⛔ Junk Value Gate: excluding {junk_count} fake punt candidates: {', '.join(junk_names)}")
+        dnp_mask = dnp_mask | junk_value_gate
+    if "ExclusionReason" not in df.columns:
+        df["ExclusionReason"] = ""
+    df.loc[junk_value_gate, "ExclusionReason"] = "junk_value_gate"
+    df.attrs["field_filters"] = {
+        "junkValueFilteredCount": junk_count,
+        "junkValueFilteredPlayers": [str(names[i]) for i in range(n_players) if junk_value_gate[i]],
+    }
 
     # 1C: Low-own + ceiling leverage mask (at least 1 per lineup)
     leverage_play_mask = (proj_own < 5.0) & (ceiling > 35.0)
@@ -3084,9 +3278,12 @@ def save_artifacts(
     sim_count: int,
     story_cards: Optional[Sequence[Dict[str, object]]] = None,
     conflict_logs: Optional[Sequence[Dict[str, object]]] = None,
+    artifact_dir: Optional[Path] = None,
+    slate_path: str = "",
+    db_path: str = "",
 ) -> Tuple[Path, Path]:
     print("\n=== PHASE 10: Save Artifacts ===")
-    artifact_dir = Path("data/artifacts")
+    artifact_dir = artifact_dir or (FRAMEWORK_ROOT / "data" / "artifacts")
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
@@ -3095,6 +3292,9 @@ def save_artifacts(
 
     player_cards = []
     for _, r in df.iterrows():
+        trust_reasons = r.get("TrustPenaltyReasons", [])
+        if not isinstance(trust_reasons, list):
+            trust_reasons = [str(trust_reasons)] if str(trust_reasons).strip() else []
         player_cards.append(
             {
                 "name": str(r["Name"]),
@@ -3107,6 +3307,8 @@ def save_artifacts(
                 "floor": float(r["Floor"]),
                 "ceiling": float(r["Ceiling"]),
                 "proj_own": float(r["ProjOwn"]),
+                "proj_own_raw": float(r.get("RawProjOwn", r["ProjOwn"])),
+                "own_calib_ratio": float(r.get("OwnCalibRatio", 1.0)),
                 "chalk_score": float(r["ChalkScore"]),
                 "chalk_adj": float(r["ChalkAdj"]),
                 "sim_mean": float(r["SimMean"]),
@@ -3121,11 +3323,30 @@ def save_artifacts(
                 "optimal_pct": float(r["OptimalPct"]),
                 "leverage": float(r["Leverage"]),
                 "own_ev": float(r["OwnEV"]),
+                "sources": {
+                    "projection": str(r.get("ProjectionSource", "missing")).strip().lower() or "missing",
+                    "ownership": str(r.get("OwnershipSource", "none")).strip().lower() or "none",
+                    "status": str(r.get("StatusSource", "missing")).strip().lower() or "missing",
+                    "minutes": str(r.get("MinutesSource", "missing")).strip().lower() or "missing",
+                },
+                "projection_fallback_flag": _boolish(r.get("ProjectionFallbackFlag", False)),
+                "ownership_missing_flag": _boolish(r.get("OwnershipMissingFlag", False)),
+                "status_fallback_flag": _boolish(r.get("StatusFallbackFlag", False)),
+                "status": str(r.get("Status", "NONE")).strip().upper() or "NONE",
+                "status_level": str(r.get("StatusLevel", "")).strip().upper(),
+                "minutes_source": str(r.get("MinutesSource", "missing")).strip().lower() or "missing",
+                "trust_penalty_points": int(r.get("TrustPenaltyPoints", 0) or 0),
+                "trust_penalty_reasons": [str(item) for item in trust_reasons if str(item).strip()],
+                "admission_reason": str(r.get("AdmissionReason", "normal")).strip().lower() or "normal",
+                "exclusion_reason": str(r.get("ExclusionReason", "")).strip().lower() or None,
             }
         )
 
     payload = {
         "date": datetime.now().isoformat(timespec="seconds"),
+        "slate_date": infer_slate_date_str(slate_path),
+        "slate_path": str(slate_path or ""),
+        "db_path": str(db_path or ""),
         "slate_type": slate_type,
         "games": {
             "count": int(df["GameKey"].nunique()),
@@ -3140,7 +3361,10 @@ def save_artifacts(
         "chalk_traps": list(chalk_traps),
         "story_cards": list(story_cards or []),
         "v3_conflicts": list(conflict_logs or []),
+        "field_filters": dict(df.attrs.get("field_filters") or {}),
+        "trust_settings": dict(df.attrs.get("trust_settings") or {}),
     }
+    annotate_payload_lineups(payload)
 
     with dated_path.open("w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
@@ -3200,27 +3424,32 @@ def main() -> int:
 
     # Phase 0: Roster refresh + Slate coverage validation
     print("\n=== PHASE 0: Pre-Flight Checks ===")
-    
-    # 0a: Refresh NBA rosters (catches trades, callups, 10-day contracts)
-    try:
-        from roster_refresh import refresh_rosters
-        refresh_rosters(verbose=True)
-    except ImportError:
-        pass
-    except Exception as e:
-        print(f"  ⚠️  Roster refresh failed: {e} — using cached data")
-    
-    # 0b: Validate slate coverage — ensure all players matched in our DBs
-    try:
-        from slate_validator import validate_slate
-        coverage = validate_slate(args.csv_path, verbose=True)
-        if coverage['unresolved']:
-            print(f"  ⚠️  Continuing with {len(coverage['unresolved'])} unresolved players — "
-                  "they'll miss PAC/cascade/sieve signals")
-    except ImportError:
-        pass
-    except Exception as e:
-        print(f"  ⚠️  Slate validator error: {e} — continuing without validation")
+
+    skip_preflight = bool(getattr(args, "skip_preflight", False) or is_backtest_replay)
+    if skip_preflight:
+        reason = "--skip-preflight" if getattr(args, "skip_preflight", False) else "backtest replay"
+        print(f"  ℹ️  Skipping live pre-flight checks ({reason})")
+    else:
+        # 0a: Refresh NBA rosters (catches trades, callups, 10-day contracts)
+        try:
+            from roster_refresh import refresh_rosters
+            refresh_rosters(verbose=True)
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"  ⚠️  Roster refresh failed: {e} — using cached data")
+
+        # 0b: Validate slate coverage — ensure all players matched in our DBs
+        try:
+            from slate_validator import validate_slate
+            coverage = validate_slate(args.csv_path, verbose=True)
+            if coverage['unresolved']:
+                print(f"  ⚠️  Continuing with {len(coverage['unresolved'])} unresolved players — "
+                      "they'll miss PAC/cascade/sieve signals")
+        except ImportError:
+            pass
+        except Exception as e:
+            print(f"  ⚠️  Slate validator error: {e} — continuing without validation")
 
     df = load_and_validate(args.csv_path)
 
@@ -3239,8 +3468,37 @@ def main() -> int:
             else:
                 print("  ℹ️  Manual Exclusions: no matching names found in slate")
 
-    slate_type = detect_slate_type(int(df["GameKey"].nunique()))
     game_count = int(df["GameKey"].nunique())
+    if getattr(args, "ownership_calibration", True):
+        model_path = Path(str(args.ownership_model)).expanduser()
+        if model_path.exists():
+            try:
+                ownership_model = load_ownership_model(model_path)
+                df, own_summary = apply_ownership_calibration(df, ownership_model, game_count)
+                if own_summary.get("applied"):
+                    validation = own_summary.get("validation", {})
+                    source_bits = ", ".join(
+                        f"{name}={count}"
+                        for name, count in own_summary.get("sources", {}).items()
+                    )
+                    print(
+                        "  🎯 Ownership Calibration: "
+                        f"holdout MAE {validation.get('baseline_mae', 0.0):.3f}"
+                        f" -> {validation.get('calibrated_mae', 0.0):.3f} "
+                        f"({validation.get('improvement_pct', 0.0):+.2f}%)"
+                    )
+                    print(
+                        "     "
+                        f"mean own {own_summary.get('before_mean', 0.0):.2f}%"
+                        f" -> {own_summary.get('after_mean', 0.0):.2f}%"
+                        f" | sources: {source_bits or 'identity'}"
+                    )
+            except Exception as exc:
+                print(f"  ⚠️  Ownership calibration skipped: {exc}")
+        else:
+            print(f"  ℹ️  Ownership calibration model not found at {model_path} — using raw ProjOwn")
+
+    slate_type = detect_slate_type(game_count)
     max_team = int(args.max_team)
     if max_team <= 0:
         raise ValueError("--max-team must be > 0")
@@ -3310,8 +3568,13 @@ def main() -> int:
         df["L5_Minutes"] = _l5_min_arr
 
         # Recency gate source metric (live slates only; skip historical backtest replay)
+        _reference_slate_date = infer_slate_date(getattr(args, "csv_path", ""))
         if 'backtest' not in str(args.csv_path).lower():
-            _days_since = compute_days_since_last_game(list(df["Name"]), _db_path)
+            _days_since = compute_days_since_last_game(
+                list(df["Name"]),
+                _db_path,
+                reference_date=_reference_slate_date,
+            )
             _days_since_arr = np.array([
                 _days_since.get(str(df["Name"].iloc[i]).strip().lower(), np.nan)
                 for i in range(len(df))
@@ -3319,6 +3582,12 @@ def main() -> int:
             df["DaysSinceLastGame"] = _days_since_arr
         else:
             df["DaysSinceLastGame"] = np.full(len(df), np.nan, dtype=float)
+
+        df = apply_trust_metadata(
+            df,
+            gpp_mode=str(args.mode).lower() == "gpp",
+            trust_aware=bool(getattr(args, "trust_aware", False)),
+        )
 
         for i in range(len(df)):
             _key = get_archetype_key(
@@ -3364,6 +3633,34 @@ def main() -> int:
         _surprise_scores = None
         df["SurpriseScore"] = np.zeros(len(df), dtype=float)
         df["SurpriseBonus"] = np.zeros(len(df), dtype=float)
+
+    if "L5_Minutes" not in df.columns:
+        _l5_mins = compute_l5_minutes(list(df["Name"]), _db_path)
+        df["L5_Minutes"] = np.array([
+            _l5_mins.get(str(df["Name"].iloc[i]).strip().lower(), 0.0)
+            for i in range(len(df))
+        ], dtype=float)
+    if "DaysSinceLastGame" not in df.columns:
+        _reference_slate_date = infer_slate_date(getattr(args, "csv_path", ""))
+        if 'backtest' not in str(args.csv_path).lower():
+            _days_since = compute_days_since_last_game(
+                list(df["Name"]),
+                _db_path,
+                reference_date=_reference_slate_date,
+            )
+            df["DaysSinceLastGame"] = np.array([
+                _days_since.get(str(df["Name"].iloc[i]).strip().lower(), np.nan)
+                for i in range(len(df))
+            ], dtype=float)
+        else:
+            df["DaysSinceLastGame"] = np.full(len(df), np.nan, dtype=float)
+
+    if "TrustPenaltyPoints" not in df.columns:
+        df = apply_trust_metadata(
+            df,
+            gpp_mode=str(args.mode).lower() == "gpp",
+            trust_aware=bool(getattr(args, "trust_aware", False)),
+        )
 
     outcomes, summary = run_correlated_simulations(df, args.sims, rng)
     df = df.copy()
@@ -3498,13 +3795,7 @@ def main() -> int:
 
         # Phase B: load matchup signals (L5 FPPG + pace diff) and Vegas environment
         _db_path_v3 = str(get_backtest_db_path())
-        _slate_date_v3 = None
-        if hasattr(args, "csv_path") and args.csv_path:
-            import re as _re
-            _dm = _re.search(r"(\d{8})", str(args.csv_path))
-            if _dm:
-                _d = _dm.group(1)
-                _slate_date_v3 = f"{_d[:4]}-{_d[4:6]}-{_d[6:]}"
+        _slate_date_v3 = infer_slate_date_str(getattr(args, "csv_path", ""))
 
         _matchup_sigs = load_matchup_signals(list(df["Name"]), _db_path_v3, _slate_date_v3)
         _vegas_env = load_vegas_environment(_db_path_v3, _slate_date_v3)
@@ -3862,6 +4153,8 @@ def main() -> int:
         if story_cards:
             print(f"  Story cards generated: {len(story_cards)}")
 
+    artifact_dir = Path(str(args.artifact_dir)).expanduser() if getattr(args, "artifact_dir", "") else None
+
     save_artifacts(
         df=df,
         lineups=lineups,
@@ -3872,6 +4165,9 @@ def main() -> int:
         sim_count=args.sims,
         story_cards=story_cards,
         conflict_logs=v3_conflicts,
+        artifact_dir=artifact_dir,
+        slate_path=str(args.csv_path),
+        db_path=str(resolved_db_path),
     )
 
     elapsed = time.perf_counter() - start
